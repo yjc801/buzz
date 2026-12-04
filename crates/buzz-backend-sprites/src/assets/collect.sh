@@ -45,6 +45,11 @@ STATE="$BUZZ/collect.state"
 # Memory paths this disk has uploaded (NUL-separated): the only remote
 # memory a pass may drop is a file this disk itself sent and has since lost.
 SEEN="$BUZZ/collect.memseen"
+# Restore state. RESTORED marks a disk whose restore finished. PENDING marks
+# one whose restore started and has not finished; it names the memory files
+# the disk already had when it started (NUL-separated).
+RESTORED="$BUZZ/collect.restored"
+PENDING="$BUZZ/collect.restore-pending"
 NOTE="/dev/shm/buzz-collect.${GEN}.note"
 # Staging lives on the durable disk: the sprite's /tmp is a small volume
 # and the first pass of a long-lived agent stages a few hundred megabytes.
@@ -71,11 +76,32 @@ RESTORE_MAX_TOTAL=$((32 * 1024 * 1024))
 say() { printf '%s collect[%s]: %s\n' "$(date -u +%FT%TZ)" "$GEN" "$*"; }
 # Say a status line only when it differs from the last one this generation
 # said, so a steady "nothing configured" costs one line, not one per pass.
-say_once() {
-    [ "$(cat "$NOTE" 2>/dev/null)" = "$*" ] && return 0
-    printf '%s' "$*" >"$NOTE"
-    say "$@"
+say_once() { say_once_in "$NOTE" "$@"; }
+say_once_in() { # <note-file> <message>
+    [ "$(cat "$1" 2>/dev/null)" = "${*:2}" ] && return 0
+    printf '%s' "${*:2}" >"$1"
+    say "${@:2}"
 }
+
+# A restore is pending from the first start that tries it until one finishes.
+# The record is taken first, before the lock or the network can fail, and
+# before any harness has run without its memory: every memory file the disk
+# has now is the agent's own, and any other that a later retry finds was made
+# by a harness that started without the stored memory.
+if [ -n "$RESTORE" ] && [ -n "${BUZZ_COLLECT_CONNECTION:-}" ] && [ ! -e "$RESTORED" ] && [ ! -e "$PENDING" ]; then
+    if ! python3 - "$HOME" >"$PENDING.tmp" <<'PY' || ! mv -f -- "$PENDING.tmp" "$PENDING"; then
+import glob, os, sys
+home, names = sys.argv[1], []
+for d in glob.glob(os.path.join(home, ".claude/projects/*/memory")):
+    slug = os.path.basename(os.path.dirname(d))
+    for root, _, files in os.walk(d):
+        names += [f"claude/{slug}/memory/" + os.path.relpath(os.path.join(root, f), d) for f in files]
+names += ["codex/" + os.path.basename(p) for p in glob.glob(os.path.join(home, ".codex/memories_*.sqlite"))]
+sys.stdout.buffer.write(b"".join(os.fsencode(n) + b"\0" for n in sorted(names)))
+PY
+        say "could not record the pending restore"
+    fi
+fi
 
 # One pass at a time per sprite. The periodic pass gives way; the final pass
 # waits for a running one, because nothing comes after it, and so does a
@@ -123,8 +149,15 @@ esac
 # over the RESTORE_MAX_* bounds is refused whole before anything is written.
 # A refusal leaves no mark, so the next start tries again; each try costs at
 # most the bounded download and a bounded expansion.
+#
+# A failed restore does not stop the harness from starting, and the harness
+# writes memory files at once: Codex creates a fresh memories_*.sqlite when
+# it opens. So a retry also restores a stored file whose local copy was made
+# after the restore went pending (a path PENDING does not name). It moves
+# that copy, with its SQLite sidecars, to `<name>.unrestored-<utc><ext>`
+# instead of overwriting it. While PENDING exists the collector does not send
+# memory, so the stored copy is still in `latest` when the retry reads it.
 if [ -n "$RESTORE" ]; then
-    RESTORED="$BUZZ/collect.restored"
     [ -e "$RESTORED" ] && exit 0
     R=$(mktemp -d "$BUZZ/.restore.XXXXXX") || exit 1
     trap 'rm -rf -- "$R"' EXIT
@@ -133,7 +166,7 @@ if [ -n "$RESTORE" ]; then
     got=$?
     case "$code" in
         200) ;;
-        404) : >"$RESTORED"; say "no stored memory to restore"; exit 0 ;;
+        404) : >"$RESTORED"; rm -f -- "$PENDING"; say "no stored memory to restore"; exit 0 ;;
         *) say "could not read the stored memory (HTTP $code); restore retried next start"; exit 1 ;;
     esac
     size=$(stat -c %s "$R/latest.tar.gz" 2>/dev/null || echo 0)
@@ -144,11 +177,11 @@ if [ -n "$RESTORE" ]; then
         say "could not download the stored memory (curl exit $got); restore retried next start"
         exit 1
     fi
-    if ! n=$(python3 - "$R/latest.tar.gz" "$R/latest.tar" "$HOME" "$RESTORE_MAX_MEMBERS" \
+    if ! summary=$(python3 - "$R/latest.tar.gz" "$R/latest.tar" "$HOME" "$PENDING" "$RESTORE_MAX_MEMBERS" \
         "$RESTORE_MAX_SCAN" "$RESTORE_MAX_META" "$RESTORE_MAX_FILE" "$RESTORE_MAX_TOTAL" <<'PY'
-import os, re, shutil, sys, tarfile, zlib
-archive, plain, home = sys.argv[1:4]
-max_members, max_scan, max_meta, max_file, max_total = map(int, sys.argv[4:9])
+import hashlib, os, re, shutil, sys, tarfile, time, zlib
+archive, plain, home, pending = sys.argv[1:5]
+max_members, max_scan, max_meta, max_file, max_total = map(int, sys.argv[5:10])
 claude = re.compile(r"claude/([^/]+)/memory/(.+)")
 codex = re.compile(r"codex/(memories_[0-9]+\.sqlite)")
 pax_record = re.compile(rb"([0-9]+) ([^=\n]+)=")
@@ -226,6 +259,26 @@ with open(archive, "rb") as f, open(plain, "wb") as out:
                     refuse("a PAX header that reframes the archive")
                 pos = end
 
+# The memory files this disk had when its restore went pending. Without that
+# record, every local file counts as the agent's own.
+try:
+    with open(pending, "rb") as f:
+        before = {os.fsdecode(n) for n in f.read().split(b"\0")}
+except FileNotFoundError:
+    before = None
+SIDECARS = ("-wal", "-shm", "-journal")  # SQLite's: they move with their database
+stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+def made_while_pending(name, dst):
+    return (before is not None and name not in before
+            and os.path.isfile(dst) and not os.path.islink(dst))
+
+def digest(f):
+    h = hashlib.sha256()
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+    return h.digest()
+
 plan, total = [], 0
 with tarfile.open(plain, "r:") as src:
     for m in src:
@@ -238,30 +291,47 @@ with tarfile.open(plain, "r:") as src:
             dst = os.path.join(home, ".codex", x[1])
         else:
             continue  # superseded/ copies and anything unexpected
-        if os.path.lexists(dst):
+        if os.path.lexists(dst) and not made_while_pending(name, dst):
             continue
         total += m.size
         if m.size > max_file or total > max_total:
             refuse(f"{name} or the set exceeds {max_file}/{max_total} bytes")
-        plan.append((m, dst))
-    for m, dst in plan:
+        aside = None
+        if os.path.lexists(dst):
+            with open(dst, "rb") as f, src.extractfile(m) as g:
+                same = digest(f) == digest(g)
+            if same and not any(os.path.lexists(dst + s) for s in SIDECARS):
+                continue
+            stem, ext = os.path.splitext(dst)
+            aside = f"{stem}.unrestored-{stamp}{ext}"
+            if any(os.path.lexists(aside + s) for s in ("",) + SIDECARS):
+                refuse(f"{aside} already exists")
+        plan.append((m, dst, aside))
+    for m, dst, aside in plan:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         part = dst + ".restoring"
         try:
             with src.extractfile(m) as f, open(part, "wb") as out:
                 shutil.copyfileobj(f, out)
+            if aside:  # sidecars first: a stale WAL must never meet the restored database
+                for s in SIDECARS + ("",):
+                    if os.path.lexists(dst + s):
+                        os.rename(dst + s, aside + s)
             os.replace(part, dst)
         finally:
             if os.path.lexists(part):
                 os.unlink(part)
-print(len(plan))
+moved = sum(1 for p in plan if p[2])
+print(f"restored {len(plan)} memory file(s)"
+      + (f", kept {moved} local copy(ies) made without them as *.unrestored-*" if moved else ""))
 PY
     ); then
         say "could not restore the stored memory; retried next start"
         exit 1
     fi
     : >"$RESTORED"
-    say "restored $n memory file(s)"
+    rm -f -- "$PENDING"
+    say "$summary"
     exit 0
 fi
 say_once "collecting to the object store"
@@ -412,7 +482,14 @@ for db in "$HOME"/.codex/memories_*.sqlite; do
     mkdir -p "$WORK/mem/codex"
     sqlite3 "$db" ".backup '$WORK/mem/codex/$(basename "$db")'" || staged=""
 done
-if [ -z "$staged" ]; then
+held=""
+if [ -e "$PENDING" ]; then
+    # This disk is still missing the stored memory it has yet to restore.
+    # Sending its memory now would replace the stored copies in `latest`
+    # before the retry can read them.
+    held=1
+    say_once_in "$NOTE.held" "memory not sent until this disk restores the stored memory"
+elif [ -z "$staged" ]; then
     say "memory staging failed; snapshot not sent"
     failed=$((failed + 1))
 elif [ -n "$(find "$WORK/mem" -type f -print -quit)" ]; then
@@ -530,4 +607,4 @@ for k in "${!SENT[@]}"; do printf '%s\t%s\n' "$k" "${SENT[$k]}"; done >"$STATE.t
 if [ "$sent" -gt 0 ] || [ "$failed" -gt 0 ]; then
     say "sent $sent, failed $failed, waiting $waiting${FINAL:+ (final)}"
 fi
-[ "$failed" -eq 0 ]
+[ "$failed" -eq 0 ] && [ -z "$held" ]

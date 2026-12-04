@@ -19,7 +19,10 @@
 #     shapes never reach the bucket;
 #   * no disk's partial view replaces the memory a previous pass sent: an
 #     empty set is not uploaded, and a recreated disk's first memory is
-#     merged over the stored archive rather than replacing it.
+#     merged over the stored archive rather than replacing it;
+#   * a restore that fails before the harness starts stays pending until a
+#     retry finishes it, sending no memory meanwhile, and the retry restores
+#     what the harness wrote without it, keeping those local copies aside.
 #
 # The scenario is the real script under a private HOME and a stub `curl`
 # standing in for the Sprites gateway and the object store behind it.
@@ -410,6 +413,44 @@ check "every refusal is logged" '[ "$(grep -c "stored memory refused" "$T/log")"
 restore "$T/home-after"
 check "a within-budget archive still restores after the refusals" '[ "$rc" -eq 0 ] && grep -q "repo notes" "$T/home-after/.claude/projects/-home-sprite-repo/memory/notes.md"'
 
-rm -rf "$T" "/dev/shm/buzz-collect.${GEN}.note"
+# 15. A restore that fails at boot does not stop the harness, and the harness
+#     writes memory at once: Codex creates a fresh memories_1.sqlite (with a
+#     WAL), and a Claude agent writes MEMORY.md. The memory those files
+#     replaced must survive both the collector passes that run in the meantime
+#     and the retry, and so must every local file, including one the disk had
+#     before the failed boot (seen 2026-12-04: the boot read got HTTP 000).
+mv "$CS/store/agents/$PK/memory/latest.tar.gz" "$T/latest.keep"
+python3 - "$CS/store/agents/$PK/memory/latest.tar.gz" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as t:
+    for name, data in (("./claude/-home-sprite/memory/MEMORY.md", b"stored memory\n"),
+                       ("./claude/-home-sprite/memory/kept.md", b"stored kept\n"),
+                       ("./codex/memories_1.sqlite", b"stored db\n")):
+        i = tarfile.TarInfo(name); i.size = len(data); t.addfile(i, io.BytesIO(data))
+PY
+cp "$CS/store/agents/$PK/memory/latest.tar.gz" "$T/stored.tar.gz"
+H6="$T/home6"
+M6="$H6/.claude/projects/-home-sprite/memory"
+mkdir -p "$M6" "$H6/.codex"
+printf 'local kept\n' >"$M6/kept.md"
+touch "$CS/fail_get"
+restore "$H6"
+rm -f "$CS/fail_get"
+check "a failed boot restore leaves it pending" '[ "$rc" -ne 0 ] && [ -e "$H6/.buzz/collect.restore-pending" ] && [ ! -e "$H6/.buzz/collect.restored" ]'
+printf 'pending notes\n' >"$M6/MEMORY.md"
+: >"$CS/puts"
+HOME="$H6" bash "$COLLECT" "$PK" "$GEN" >>"$T/log" 2>&1
+rc=$?
+check "a pending disk sends no memory" '[ "$rc" -ne 0 ] && ! grep -q memory/ "$CS/puts" && cmp -s "$CS/store/agents/$PK/memory/latest.tar.gz" "$T/stored.tar.gz" && grep -q "memory not sent until this disk restores" "$T/log"'
+printf 'fresh db\n' >"$H6/.codex/memories_1.sqlite"
+printf 'fresh wal\n' >"$H6/.codex/memories_1.sqlite-wal"
+restore "$H6"
+check "the retry finishes the restore" '[ "$rc" -eq 0 ] && [ -e "$H6/.buzz/collect.restored" ] && [ ! -e "$H6/.buzz/collect.restore-pending" ]'
+check "the retry restores what the harness made without it" 'grep -qx "stored memory" "$M6/MEMORY.md" && grep -qx "stored db" "$H6/.codex/memories_1.sqlite"'
+check "the retry keeps those local copies aside, sidecars with them" 'grep -qx "pending notes" "$M6"/MEMORY.unrestored-*.md && grep -qx "fresh db" "$H6"/.codex/memories_1.unrestored-*.sqlite && grep -qx "fresh wal" "$H6"/.codex/memories_1.unrestored-*.sqlite-wal && [ ! -e "$H6/.codex/memories_1.sqlite-wal" ]'
+check "the retry leaves a file the disk had before the failed boot" 'grep -qx "local kept" "$M6/kept.md" && grep -q "kept 2 local copy" "$T/log"'
+mv "$T/latest.keep" "$CS/store/agents/$PK/memory/latest.tar.gz"
+
+rm -rf "$T" "/dev/shm/buzz-collect.${GEN}.note" "/dev/shm/buzz-collect.${GEN}.note.held"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

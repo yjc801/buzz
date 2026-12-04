@@ -4,7 +4,8 @@ name: buzz-pr-auto-merge
 # its Buzz channel and every deterministic gate agrees. Full contract:
 # docs/pr-auto-merge.md. Fork-only; upstream has no counterpart.
 #
-# Alex performs no GitHub writes. His signed Buzz verdict message — ending in
+# Alex never merges, and his GitHub writes (a comment mirror of each round)
+# authorize nothing. His signed Buzz verdict message — ending in
 # the machine trailer (Reviewed <sha> …, VERDICT:, RISK:, AUTO-MERGE:) — is
 # the authorization artifact. This workflow reads that message with the same
 # CI relay identity the PR mirror uses, computes a deterministic path-risk

@@ -601,10 +601,25 @@ fn parse_error_body(text: &str) -> serde_json::Value {
 
 /// Whether a create's error body says the labels themselves were malformed.
 ///
-/// Sprites 2 answers a label containing `=` or `/` with 400 and a message of
-/// the form `labels.0 has invalid format` (measured 2026-12-05). Which field
-/// of the body carries it was not recorded, so the whole body is searched.
+/// Sprites 2 answers a label containing `=` or `/` with 400 and this body
+/// (measured 2026-12-05), and creates nothing:
+///
+/// ```json
+/// {"error":{"code":"invalid_config",
+///           "message":"Invalid config: labels.1 has invalid format.",
+///           "details":{"message":"has invalid format","field":"labels.1"}}}
+/// ```
+///
+/// `details.field` is authoritative when the body has one: the same error
+/// code covers every other malformed field of the request. A body without it
+/// is searched whole, so a differently shaped refusal still reads as one.
 fn labels_rejected(body: &serde_json::Value) -> bool {
+    if let Some(field) = body
+        .pointer("/error/details/field")
+        .and_then(|f| f.as_str())
+    {
+        return field.starts_with("labels");
+    }
     let text = body.to_string().to_ascii_lowercase();
     text.contains("labels") && text.contains("invalid format")
 }
@@ -730,6 +745,19 @@ mod tests {
     /// refusal; any other 400 keeps its own diagnosis.
     #[test]
     fn a_label_refusal_is_told_apart_from_other_bad_requests() {
+        // The body a Sprites 2 org answered on 2026-12-05, verbatim.
+        let measured = parse_error_body(
+            r#"{"error":{"code":"invalid_config","message":"Invalid config: labels.1 has invalid format.","details":{"message":"has invalid format","field":"labels.1"},"request_id":"GO5yRxZCIP194glQgB4E"}}"#,
+        );
+        assert!(labels_rejected(&measured), "{measured}");
+        // The same error code names whichever field was malformed; only the
+        // labels select the retry.
+        let other_field = serde_json::json!({"error": {
+            "code": "invalid_config",
+            "message": "Invalid config: name has invalid format; labels are fine.",
+            "details": {"message": "has invalid format", "field": "name"},
+        }});
+        assert!(!labels_rejected(&other_field), "{other_field}");
         for body in [
             serde_json::json!({"error": "labels.3 has invalid format"}),
             serde_json::json!({"message": "Labels.0 has invalid format"}),

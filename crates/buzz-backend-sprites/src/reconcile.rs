@@ -302,7 +302,8 @@ async fn deploy_loop(
                     }
                     CreateOutcome::LabelsRejected => {
                         return Err(format!(
-                            "Fly Sprites refused this provider's labels for {sprite_name:?}                              as malformed, so the sprite was not created. Nothing was                              changed."
+                            "Fly Sprites refused this provider's labels for {sprite_name:?} \
+                             as malformed, so the sprite was not created. Nothing was changed."
                         ))
                     }
                     // We lost: a concurrent deploy of this agent owns the

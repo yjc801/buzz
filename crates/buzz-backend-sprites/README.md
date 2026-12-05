@@ -59,6 +59,23 @@ names the source, and points at the fix rather than reporting a bare 401.
 | `install_claude_adapter` | true | provision `@agentclientprotocol/claude-agent-acp` |
 | `install_codex_adapter` | true | provision `@agentclientprotocol/codex-acp` |
 | `preapprove_agent_tools` | true | let the agent use its tools: Claude Code gets provider-managed shell/file/fetch allow rules, Codex starts in full-access mode. Off = converse-only — the Claude rules are removed and Codex starts read-only, with every escalation denied |
+| `sprite_idle_seconds` | 120 | Sprites 2 only, at creation: how long the sprite keeps running once nothing holds it awake (10 to 86400) |
+| `sprite_memory_gb` | 8 | Sprites 2 only, at creation: memory in GiB (1 to 32) |
+
+The last two are a new sprite's `config`. A Sprites 2 org takes them on the
+create call; Sprites 1 documents no such field, and whether it would ignore one
+or refuse the create has not been tried. So they are sent only when the
+platform has shown which generation it is, by refusing the legacy labels (see
+Identity and ownership): the first create is the request Sprites 1 has always
+accepted, and the retry that refusal selects carries the config. A sprite that
+already exists keeps what it was created with; nothing here is re-asserted on a
+later deploy.
+
+The idle timeout is the one that matters. A Sprites 2 org stops an idle sprite
+after 30 seconds by default, and a stop there kills every process. The agent's
+own shutdown is slower than that: the keeper lets the hold go within a minute
+of the harness exiting, and the collector's last pass starts within a minute of
+the same exit, on its own timer. Two minutes lets that pass start and run.
 
 The agent's launch command must be one the sprite can actually run after
 provisioning: `buzz-agent` (always installed, via the sprig multicall), or

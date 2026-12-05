@@ -289,8 +289,15 @@ async fn deploy_loop(
                 if !legacy_labels_refused {
                     labels.extend(identity.legacy_labels());
                 }
+                // The same refusal is the only evidence, before a sprite
+                // exists, of which generation this org is — and so the only
+                // point at which a creation config can be sent to a platform
+                // known to take one. A first attempt never carries it: that
+                // request is the one Sprites 1 has always accepted, and
+                // Sprites 1 documents no `config`.
+                let config = legacy_labels_refused.then(|| cfg.sprite_config());
                 match substrate
-                    .create_sprite(&sprite_name, &labels)
+                    .create_sprite(&sprite_name, &labels, config.as_ref())
                     .await
                     .map_err(|SubstrateError(e)| e)?
                 {

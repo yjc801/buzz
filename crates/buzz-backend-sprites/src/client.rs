@@ -269,11 +269,8 @@ impl SpritesClient {
     /// caller handles or a `SubstrateError` naming status and body.
     async fn error_body(response: reqwest::Response) -> (u16, serde_json::Value) {
         let status = response.status().as_u16();
-        let body = response
-            .json::<serde_json::Value>()
-            .await
-            .unwrap_or(serde_json::Value::Null);
-        (status, body)
+        let text = response.text().await.unwrap_or_default();
+        (status, parse_error_body(&text))
     }
 
     /// Open the exec WebSocket with the Bearer header.
@@ -591,6 +588,17 @@ impl Substrate for SpritesClient {
     }
 }
 
+/// An error response's body: JSON when it is JSON, otherwise its text (cut to
+/// a few hundred characters, since it ends up in an error message), so a
+/// plain-text refusal is not lost.
+fn parse_error_body(text: &str) -> serde_json::Value {
+    match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) if text.trim().is_empty() => serde_json::Value::Null,
+        Err(_) => serde_json::Value::String(text.trim().chars().take(300).collect()),
+    }
+}
+
 /// Whether a create's error body says the labels themselves were malformed.
 ///
 /// Sprites 2 answers a label containing `=` or `/` with 400 and a message of
@@ -726,9 +734,20 @@ mod tests {
             serde_json::json!({"error": "labels.3 has invalid format"}),
             serde_json::json!({"message": "Labels.0 has invalid format"}),
             serde_json::json!({"errors": [{"detail": "labels.4 has invalid format"}]}),
+            // A body that is not JSON is kept as text, not dropped.
+            parse_error_body("labels.0 has invalid format\n"),
         ] {
             assert!(labels_rejected(&body), "{body}");
         }
+        assert_eq!(parse_error_body(""), serde_json::Value::Null);
+        assert_eq!(
+            parse_error_body(r#"{"error":"x"}"#),
+            serde_json::json!({"error": "x"})
+        );
+        assert_eq!(
+            parse_error_body(&"x".repeat(5000)).as_str().map(str::len),
+            Some(300)
+        );
         for body in [
             serde_json::json!({"error": "name has invalid format"}),
             serde_json::json!({"error": "sprite already exists"}),

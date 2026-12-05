@@ -82,9 +82,10 @@ pub struct ProbeReport {
     pub lock_held: bool,
     pub comm: String,
     pub gen: String,
-    /// The generation's keep-awake task is definitely absent. False when it
-    /// is held, unreadable, or the probe predates the field — only a definite
-    /// absence may trigger a repair.
+    /// The generation's keep-awake hold (a task on Sprites 1, the sprite's
+    /// lease on Sprites 2) is definitely absent. False when it is held,
+    /// unreadable, or the probe predates the field — only a definite absence
+    /// may trigger a repair.
     pub lease_missing: bool,
 }
 
@@ -207,15 +208,24 @@ mod tests {
         let first_hold = LAUNCHER_SH.find("exit 4").unwrap();
         let exec = LAUNCHER_SH.rfind(r#"exec "$BUZZ/bin/buzz-acp""#).unwrap();
         assert!(first_hold < start && start < exec);
-        assert!(
-            !LAUNCHER_SH.contains(r#"hb -X PUT "$TASK_URL" -d '{"expire":"5m"}' || true"#),
-            "a second, in-session refresh loop is back in the launcher"
-        );
+        // Every hold operation lives in keepawake.sh, which knows both
+        // platform generations. One spelled out here again would be a
+        // second, in-session refresh loop, or a hold only one generation
+        // honours. (The launcher does read the lease's `status`, to learn
+        // whether it must leave its session; it never takes or drops one.)
+        for own in ["/v1/tasks", "api.sock", "keep-awake --for", "--release"] {
+            assert!(
+                !LAUNCHER_SH.contains(own),
+                "the launcher holds the sprite awake on its own again ({own})"
+            );
+        }
     }
 
-    /// The keeper holds the same generation-scoped task the launcher takes,
-    /// survives a failing sleep, is single-instance per generation, and only
-    /// deletes the hold once the harness is gone.
+    /// The keeper holds a generation-scoped task, survives a failing sleep,
+    /// is single-instance per generation, and only gives the hold up once
+    /// the harness is gone. One fixed URL definition carrying ${GEN},
+    /// referenced everywhere else, makes a second fixed-name task operation
+    /// impossible to add unnoticed.
     #[test]
     fn the_keeper_is_generation_scoped_and_hard_to_kill_quietly() {
         assert!(KEEPAWAKE_SH.contains("/v1/tasks/buzz-agent-${GEN}"));
@@ -226,12 +236,57 @@ mod tests {
         // fd 8 outlived a killed keeper live and made the repair's fresh
         // keeper exit on a taken lock.
         assert!(KEEPAWAKE_SH.contains(r#""$@" 8>&-"#));
-        // Bounded API calls: a hung curl is a loop that stops renewing.
+        // Bounded calls: a hung curl, or a hung guest CLI, is a loop that
+        // stops renewing.
         assert!(KEEPAWAKE_SH.contains("--max-time"));
+        assert!(KEEPAWAKE_SH.contains(r#"timeout 20 sprite-env keep-awake "$@" 8>&-"#));
         // The repair evicts a non-renewing owner rather than deferring to
         // its lock (behaviour: tests/keepawake.test.sh).
         assert!(KEEPAWAKE_SH.contains(r#"kill -KILL -- "-$old""#));
-        assert!(KEEPAWAKE_SH.contains(r#"trap 'alive || api -X DELETE"#));
+        assert!(KEEPAWAKE_SH.contains("trap 'alive || release' EXIT"));
+    }
+
+    /// A Sprites 2 sprite has one keep-awake lease, not a task per
+    /// generation, so the generation scoping the task name gave for free has
+    /// to be stated: the lease is released only while this generation is
+    /// still the recorded one, and a lease counts as held only when its own
+    /// status says so. A lease is capped at an hour; five minutes renewed
+    /// every minute stays far inside it. (Behaviour: tests/keepawake.test.sh.)
+    #[test]
+    fn the_sprite_wide_lease_is_proven_and_released_only_by_its_generation() {
+        let release = KEEPAWAKE_SH
+            .find("lease --release")
+            .expect("the keeper no longer releases the keep-awake lease");
+        let line_start = KEEPAWAKE_SH[..release].rfind('\n').map_or(0, |i| i + 1);
+        assert!(
+            KEEPAWAKE_SH[line_start..release]
+                .contains(r#"[ "$(cat "$BUZZ/agent.gen" 2>/dev/null)" = "$GEN" ] &&"#),
+            "the sprite's only lease is released without checking whose it is"
+        );
+        assert_eq!(
+            KEEPAWAKE_SH.matches("--release").count(),
+            1,
+            "a second, unguarded release of the sprite's only lease"
+        );
+        assert!(
+            KEEPAWAKE_SH.contains("lease --for 5m >/dev/null 2>&1 && lease_held && return 0"),
+            "a lease is believed without its status, or is no longer five minutes"
+        );
+        assert!(KEEPAWAKE_SH.contains("while sleep 60 8>&- || true; alive; do"));
+    }
+
+    /// The probe reads the hold of either generation, and is self-contained:
+    /// it also runs against a half-provisioned sprite, where calling into an
+    /// older keepawake.sh would start a loop instead of answering.
+    #[test]
+    fn the_probe_reads_either_hold_without_the_keeper() {
+        assert!(PROBE_SH.contains("sprite-env keep-awake status"));
+        assert!(PROBE_SH.contains(r#"*'"keep_awake_until_ms"'*"#));
+        assert!(PROBE_SH.contains("http://sprite/v1/tasks"));
+        assert!(
+            !PROBE_SH.contains("keepawake.sh\""),
+            "the probe runs the keeper script, which an older version answers by looping"
+        );
     }
 
     #[test]
@@ -611,8 +666,60 @@ mod tests {
         );
     }
 
+    /// On Sprites 2 the launcher runs itself again in a session of its own
+    /// before it does anything a harness depends on: the platform kills the
+    /// launching session's process group about 30 seconds after the provider
+    /// hangs up (measured). The order is what makes that safe — the election
+    /// first, so a loser still exits 3 to its caller and the lock crosses the
+    /// fork on fd 9; then the move; and only the run that will become the
+    /// harness reads the secret and records its PID.
+    #[test]
+    fn the_launcher_leaves_a_reaped_session_before_it_becomes_the_harness() {
+        let at = |needle: &str| {
+            LAUNCHER_SH
+                .find(needle)
+                .unwrap_or_else(|| panic!("the launcher no longer has {needle:?}"))
+        };
+        let guard = at(r#"if [ -z "${BUZZ_LAUNCHER_OWN_SESSION:-}" ]; then"#);
+        let election = at("flock -w 5 9");
+        let loser = at("exit 3");
+        let leave = at(r#"BUZZ_LAUNCHER_OWN_SESSION=1 exec setsid bash "$0" "$@""#);
+        let intake = at(r#". "$ENVF""#);
+        let breadcrumb = at(r#"echo "$SELF" >"$BUZZ/agent.pid""#);
+        assert!(
+            guard < election && election < loser && loser < leave,
+            "the election must be decided, in the session, before the launcher leaves it"
+        );
+        assert!(
+            leave < intake && leave < breadcrumb,
+            "the secret and the PID belong to the run that becomes the harness"
+        );
+        // The lock is opened once, by the run that holds the election. The
+        // run in its own session inherits that descriptor; opening the file
+        // again would contend with it.
+        let open_lock = r#"exec 9>"$BUZZ/agent.lock""#;
+        assert_eq!(LAUNCHER_SH.matches(open_lock).count(), 1);
+        assert!(guard < at(open_lock) && at(open_lock) < leave);
+        // Only where the platform has a keep-awake lease: a Sprites 1 sprite
+        // stays the pane process, as it always was.
+        let condition = at("if reaps_sessions; then");
+        assert!(election < condition && condition < leave);
+        assert!(LAUNCHER_SH.contains(r#"sprite-env keep-awake status"#));
+        // No terminal survives the move, so the output needs a home, and a
+        // file nothing trims is a disk that fills.
+        let line_end = leave + LAUNCHER_SH[leave..].find('\n').unwrap();
+        let line = &LAUNCHER_SH[leave..line_end];
+        assert!(
+            line.contains("</dev/null") && line.contains(r#">>"$HARNESS_LOG" 2>&1"#),
+            "the harness must not keep the session's terminal: {line}"
+        );
+        assert!(LAUNCHER_SH.contains("trim_harness_log || true"));
+    }
+
     /// The launcher must exec the harness personality (comm "buzz-acp") and
     /// end in exactly one exec — the signal-path argument depends on both.
+    /// (The move into its own session, above, starts the launcher over; it
+    /// is not a second way to become the harness.)
     #[test]
     fn launcher_execs_the_harness_as_its_last_act() {
         let exec_lines: Vec<&str> = LAUNCHER_SH
@@ -633,43 +740,52 @@ mod tests {
         );
     }
 
-    /// The first task lease is a startup requirement, not fire-and-forget:
-    /// without it a quiet sprite hibernates (~30s) before the 60s refresh
-    /// loop's first retry, freezing that loop and stranding a "running"
-    /// agent. The failure path must exit before the exec so the probe reads
-    /// stopped and the deploy reports the truth.
+    /// The first hold is a startup requirement, not fire-and-forget:
+    /// without it a quiet sprite stops (~30s) before the 60s refresh loop's
+    /// first retry, stranding a "running" agent. The failure path must exit
+    /// before the exec so the probe reads stopped and the deploy reports the
+    /// truth, and the hold is asked for after the breadcrumbs that scope it,
+    /// off the election lock.
     #[test]
-    fn the_first_task_lease_is_required_before_the_exec() {
+    fn the_first_hold_is_required_before_the_exec() {
         assert!(
-            LAUNCHER_SH.contains("could not take the keep-awake task lease"),
-            "no mandatory first-lease failure path in the launcher"
+            LAUNCHER_SH.contains("could not take the keep-awake hold"),
+            "no mandatory first-hold failure path in the launcher"
+        );
+        let hold = LAUNCHER_SH
+            .find(r#"if ! "$BUZZ/keepawake.sh" --hold 9>&-; then"#)
+            .expect("the launcher no longer takes its first hold through keepawake.sh");
+        let breadcrumb = LAUNCHER_SH
+            .find(r#"printf '%s' "$GEN" >"$BUZZ/agent.gen""#)
+            .expect("the launcher no longer records its generation");
+        assert!(
+            breadcrumb < hold,
+            "the hold is taken before the generation that scopes it is recorded"
         );
         let fail = LAUNCHER_SH
             .find("exit 4")
-            .expect("no failing exit for the first task lease");
+            .expect("no failing exit for the first hold");
         let exec = LAUNCHER_SH
             .rfind(r#"exec "$BUZZ/bin/buzz-acp""#)
             .expect("no harness exec");
         assert!(fail < exec, "the lease failure path must precede the exec");
     }
 
-    /// The keep-awake task is generation-scoped. With a shared name, a
-    /// predecessor's sleeping heartbeat child can wake after its harness
-    /// exited, and its EXIT trap then deletes the *successor's* hold —
-    /// which the successor won't refresh for up to 60s, longer than the
-    /// ~30s quiet-idle window. One fixed URL definition carrying ${GEN},
-    /// referenced everywhere else, makes a second fixed-name task
-    /// operation impossible to add unnoticed.
+    /// `--hold` is the launcher's mandatory first hold: bounded retries, then
+    /// a failing exit the launcher turns into a failed start. A missing
+    /// generation must fail it too, never read as "nothing to hold".
     #[test]
-    fn the_keep_awake_task_is_generation_scoped() {
+    fn the_first_hold_retries_briefly_then_fails() {
+        let start = KEEPAWAKE_SH
+            .find(r#"if [ "${1:-}" = "--hold" ]; then"#)
+            .expect("keepawake.sh no longer has a first-hold mode");
+        let body = &KEEPAWAKE_SH[start..start + KEEPAWAKE_SH[start..].find("\nfi\n").unwrap()];
+        assert!(body.contains("for _ in 1 2 3 4 5; do"), "{body}");
+        assert!(body.contains("take && exit 0"), "{body}");
+        assert!(body.trim_end().ends_with("exit 4"), "{body}");
         assert!(
-            LAUNCHER_SH.contains("/v1/tasks/buzz-agent-${GEN}"),
-            "the task name must carry the generation"
-        );
-        assert_eq!(
-            LAUNCHER_SH.matches("/v1/tasks/").count(),
-            1,
-            "every task operation must go through the one generation-scoped URL"
+            KEEPAWAKE_SH.contains(r#"[ "${1:-}" = "--hold" ] && exit 4"#),
+            "a first hold with no recorded generation no longer fails"
         );
     }
 

@@ -18,11 +18,19 @@
 # Collection is opt-in and fails closed: nothing is sent unless
 # BUZZ_COLLECT_CONNECTION names exactly one such connection AND its access
 # policy confines it to this provider's sprites — no allow_all, no
-# name_prefix, and sprite_labels carrying the managed-by label. One
+# name_prefix, and sprite_labels carrying the managed-by label (in either
+# spelling; a policy requires every label it lists, so it names one). One
 # connection serves the whole fleet by design: every agent's sprite can
 # reach every agent's prefix, so the label is what keeps the bucket's
 # plaintext transcripts away from the org's other sprites, not from the
 # fleet's own agents.
+#
+# Where the connections are listed depends on the platform generation. A
+# Sprites 1 sprite asks the gateway (`/v1/gateway/list`). A Sprites 2 sprite
+# gets 404 there and reads its discovery document on the in-sprite socket
+# instead. That document has only been seen with no connectors in it, so its
+# reading is a guess held to the same rule: a connector whose policy it does
+# not show is not confined, and nothing is sent.
 #
 # Failure discipline: a file counts as collected only after its PUT
 # succeeded, recorded by appending to an on-disk state file. A failed upload
@@ -116,24 +124,63 @@ else
 fi
 
 [ -n "${BUZZ_COLLECT_CONNECTION:-}" ] || { say_once "BUZZ_COLLECT_CONNECTION unset; nothing collected"; exit 0; }
-GW=$(curl -sf --max-time 20 https://api.sprites.dev/v1/gateway/list | python3 -c '
+# The connections this sprite may use. The gateway's list where there is one
+# (Sprites 1); the in-sprite discovery document where that answers 404
+# (Sprites 2).
+connections() {
+    curl -sf --max-time 20 https://api.sprites.dev/v1/gateway/list ||
+        curl -sf --max-time 20 --unix-socket /.sprite/api.sock http://sprite/v1/discovery
+}
+GW=$(connections | python3 -c '
 import json, os, sys
 want = os.environ["BUZZ_COLLECT_CONNECTION"]
-cs = [c for c in json.load(sys.stdin).get("connections", [])
-      if c.get("provider") == "s3_object_store" and c.get("display_name") == want]
+MANAGED_BY = ("buzz.block.xyz/managed-by=buzz-backend-sprites",
+              "buzz.block.xyz.managed-by.buzz-backend-sprites")
+
+def entries(doc):
+    # The gateway list is {"connections": [...]}. The discovery document
+    # carries a connectors member, at the top or under data: taken here
+    # as a list, an object of connectors keyed by id, or an object of lists
+    # keyed by provider. Anything else yields nothing.
+    for holder in (doc, doc.get("data") if isinstance(doc, dict) else None):
+        if not isinstance(holder, dict):
+            continue
+        for member in ("connections", "connectors"):
+            found = holder.get(member)
+            if isinstance(found, list):
+                yield from (c for c in found if isinstance(c, dict))
+            elif isinstance(found, dict):
+                for key, value in found.items():
+                    if isinstance(value, dict):
+                        yield {"id": key, **value}
+                    elif isinstance(value, list):
+                        yield from ({"provider": key, **c} for c in value if isinstance(c, dict))
+
+cs = [c for c in entries(json.load(sys.stdin))
+      if c.get("provider") == "s3_object_store" and want in (c.get("display_name"), c.get("name"))]
 if len(cs) != 1:
     sys.exit(3 if cs else 2)
-policy = cs[0].get("access_policy") or {}
-if (policy.get("allow_all") or policy.get("name_prefix")
-        or "buzz.block.xyz/managed-by=buzz-backend-sprites" not in (policy.get("sprite_labels") or [])):
+policy = cs[0].get("access_policy")
+if not isinstance(policy, dict):
+    sys.exit(5)
+labels = policy.get("sprite_labels") or []
+if policy.get("allow_all") or policy.get("name_prefix") or not any(m in labels for m in MANAGED_BY):
     sys.exit(4)
-print(cs[0]["gateway_base_url"].rstrip("/"))
+base = cs[0].get("gateway_base_url")
+if not base and isinstance(cs[0].get("id"), str):
+    # The path the API reference gives a connector: /v1/gateway/<provider>/<id>.
+    base = "https://api.sprites.dev/v1/gateway/s3_object_store/" + cs[0]["id"]
+if not isinstance(base, str) or not base.startswith("https://"):
+    sys.exit(6)
+print(base.rstrip("/"))
 ')
 case $? in
     0) ;;
     2) say_once "no s3_object_store connection named $BUZZ_COLLECT_CONNECTION; nothing collected"; exit 1 ;;
     3) say_once "several s3_object_store connections named $BUZZ_COLLECT_CONNECTION; nothing collected"; exit 1 ;;
-    4) say_once "connection $BUZZ_COLLECT_CONNECTION is not confined to sprite_labels [buzz.block.xyz/managed-by=buzz-backend-sprites]; nothing collected"; exit 1 ;;
+    4) say_once "connection $BUZZ_COLLECT_CONNECTION is not confined to sprite_labels [buzz.block.xyz/managed-by=buzz-backend-sprites or buzz.block.xyz.managed-by.buzz-backend-sprites]; nothing collected"; exit 1 ;;
+    5) say_once "connection $BUZZ_COLLECT_CONNECTION does not show its access policy, so it cannot be confirmed confined; nothing collected"; exit 1 ;;
+    6) say_once "connection $BUZZ_COLLECT_CONNECTION has no gateway address; nothing collected"; exit 1 ;;
     *) say "gateway discovery failed; retrying next pass"; exit 1 ;;
 esac
 

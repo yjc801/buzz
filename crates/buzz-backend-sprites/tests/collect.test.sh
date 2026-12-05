@@ -24,6 +24,11 @@
 #     retry finishes it, sending no memory meanwhile, and the retry restores
 #     what the harness wrote without it, keeping those local copies aside.
 #
+#   * the connection is found on either platform generation — the gateway's
+#     list on Sprites 1, the in-sprite discovery document where that list
+#     answers 404 (Sprites 2) — and a connector whose policy cannot be read
+#     is as good as unconfined.
+#
 # The scenario is the real script under a private HOME and a stub `curl`
 # standing in for the Sprites gateway and the object store behind it.
 
@@ -39,11 +44,13 @@ GEN="ct$$x"
 PK="ab12cd34"
 GW="https://gw.test/v1/gateway/s3_object_store/conn"
 
-# The stub gateway and object store. The discovery call answers from
-# $CS/connections; PUT -T stores the body under $CS/store/<key> and counts
-# it; GET ?list-type=2 lists; GET <key> answers 200 or 404 like the gateway;
-# DELETE removes. `fail_put` fails every PUT, `fail_idx` the snapshot index
-# PUT, `fail_get` every object GET.
+# The stub gateway and object store. The gateway's list answers from
+# $CS/connections, or with a 404 once `no_gateway_list` exists (a Sprites 2
+# sprite); the in-sprite discovery document answers from $CS/discovery, or
+# with a 404 when there is none (a Sprites 1 sprite). PUT -T stores the body
+# under $CS/store/<key> and counts it; GET ?list-type=2 lists; GET <key>
+# answers 200 or 404 like the gateway; DELETE removes. `fail_put` fails every
+# PUT, `fail_idx` the snapshot index PUT, `fail_get` every object GET.
 cat >"$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 m=GET url="" up="" out="" w=""
@@ -54,13 +61,18 @@ while [ $# -gt 0 ]; do
         -T) up=$2; m=PUT; shift ;;
         -o) out=$2; shift ;;
         -w) w=1; shift ;;
-        -H|--max-time|--retry|--max-filesize) shift ;;
-        https://*) url=$1 ;;
+        -H|--max-time|--retry|--max-filesize|--unix-socket) shift ;;
+        https://*|http://*) url=$1 ;;
     esac
     shift
 done
 case "$url" in
-    */v1/gateway/list) cat "$CS/connections"; exit 0 ;;
+    */v1/gateway/list)
+        [ -e "$CS/no_gateway_list" ] && exit 22
+        cat "$CS/connections"; exit 0 ;;
+    http://sprite/v1/discovery)
+        [ -e "$CS/discovery" ] || exit 22
+        cat "$CS/discovery"; exit 0 ;;
 esac
 key=${url#*/conn/}
 case "$m" in
@@ -450,6 +462,51 @@ check "the retry restores what the harness made without it" 'grep -qx "stored me
 check "the retry keeps those local copies aside, sidecars with them" 'grep -qx "pending notes" "$M6"/MEMORY.unrestored-*.md && grep -qx "fresh db" "$H6"/.codex/memories_1.unrestored-*.sqlite && grep -qx "fresh wal" "$H6"/.codex/memories_1.unrestored-*.sqlite-wal && [ ! -e "$H6/.codex/memories_1.sqlite-wal" ]'
 check "the retry leaves a file the disk had before the failed boot" 'grep -qx "local kept" "$M6/kept.md" && grep -q "kept 2 local copy" "$T/log"'
 mv "$T/latest.keep" "$CS/store/agents/$PK/memory/latest.tar.gz"
+
+# 16. Where the connection is found depends on the platform generation, and a
+#     Sprites 2 sprite carries the managed-by label in its other spelling. A
+#     pass that finds its connection sends a new quiet transcript; one that
+#     does not sends nothing.
+MB2="buzz.block.xyz.managed-by.buzz-backend-sprites"
+SCOPED2='{"sprite_labels":["'$MB2'"]}'
+ENTRY='"provider":"s3_object_store","display_name":"agent-memories","access_policy":'$SCOPED2
+sent=0
+found() { # <label> — the pass sends a transcript it has not sent before
+    sent=$((sent + 1))
+    printf '{"n":%s}\n' "$sent" >"$P/found$sent.jsonl"
+    touch -d '1 hour ago' "$P/found$sent.jsonl"
+    run
+    check "$1 is found" '[ "$rc" -eq 0 ] && grep -q "found$sent.jsonl" "$CS/puts"'
+}
+unfound() { # <label> <log line> — the pass fails, sends nothing, and says why
+    why=$2
+    : >"$T/log"
+    run
+    check "$1 collects nothing" '[ "$rc" -ne 0 ] && [ ! -s "$CS/puts" ] && grep -q "$why" "$T/log"'
+}
+conn "$SCOPED2" agent-memories >"$CS/connections"
+found "a gateway connection confined by the portable label"
+touch "$CS/no_gateway_list"
+unfound "a sprite with neither a gateway list nor a discovery document" "gateway discovery failed"
+printf '{"connectors":[{%s,"gateway_base_url":"%s/"}]}\n' "$ENTRY" "$GW" >"$CS/discovery"
+found "a discovery document listing connectors"
+printf '{"data":{"connectors":{"conn":{%s}}}}\n' "$ENTRY" >"$CS/discovery"
+found "a discovery document keying connectors by id, under data"
+printf '{"connectors":{"s3_object_store":[{"id":"conn","display_name":"agent-memories","access_policy":%s}]}}\n' "$SCOPED2" >"$CS/discovery"
+found "a discovery document grouping connectors by provider"
+printf '{"connectors":{"conn":{"provider":"s3_object_store","name":"agent-memories","access_policy":%s}}}\n' "$SCOPED" >"$CS/discovery"
+found "a connector named by name, confined by the legacy label"
+printf '{"connectors":{}}\n' >"$CS/discovery"
+unfound "a discovery document with no connectors" "no s3_object_store connection named"
+printf '{"connectors":[{"provider":"s3_object_store","display_name":"agent-memories","id":"conn"}]}\n' >"$CS/discovery"
+unfound "a connector that does not show its policy" "does not show its access policy"
+printf '{"connectors":[{%s}]}\n' "$ENTRY" >"$CS/discovery"
+unfound "a connector with no gateway address" "has no gateway address"
+printf '{"connectors":[{"provider":"s3_object_store","display_name":"agent-memories","id":"conn","access_policy":{"allow_all":true,"sprite_labels":["%s"]}}]}\n' "$MB2" >"$CS/discovery"
+unfound "an allow_all connector in a discovery document" "is not confined to sprite_labels"
+printf '["connectors"]\n' >"$CS/discovery"
+unfound "a discovery document of another shape" "no s3_object_store connection named"
+rm -f "$CS/no_gateway_list" "$CS/discovery"
 
 rm -rf "$T" "/dev/shm/buzz-collect.${GEN}.note" "/dev/shm/buzz-collect.${GEN}.note.held"
 echo "$pass passed, $fail failed"

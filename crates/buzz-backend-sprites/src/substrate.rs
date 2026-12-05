@@ -18,7 +18,7 @@ pub struct SpriteMeta {
     /// `cold` | `warm` | `running` (informational — never a classification
     /// input on its own; the probe is the truth about the harness).
     pub status: String,
-    /// Flat `key=value` strings (see `naming`).
+    /// Flat strings, in either label spelling (see `naming`).
     pub labels: Vec<String>,
     /// `sprite` | `public` — asserted back to `sprite` during provision.
     pub url_auth: Option<String>,
@@ -59,6 +59,25 @@ pub enum CreateOutcome {
     ConcurrentLimit {
         message: String,
     },
+    /// The platform refused the label set as malformed and created nothing.
+    /// A Sprites 2 org answers this to the legacy `key=value` spelling.
+    LabelsRejected,
+}
+
+/// Resources and idle policy asked for when a sprite is created.
+///
+/// Only a Sprites 2 org's create call is known to take these (measured
+/// 2026-12-05: the values came back in the created sprite's `config` and the
+/// VM had the memory asked for). Sprites 1 documents no such field, so the
+/// deploy loop sends this only once the platform has shown which generation
+/// it is — see `reconcile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpriteConfig {
+    /// How long the sprite keeps running with no exec, connection or
+    /// keep-awake lease before the platform stops it.
+    pub idle_timeout: Duration,
+    /// Memory in GiB.
+    pub memory_gb: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +118,7 @@ pub trait Substrate {
         &self,
         name: &str,
         labels: &[String],
+        config: Option<&SpriteConfig>,
     ) -> Result<CreateOutcome, SubstrateError>;
 
     /// Re-assert URL privacy during provision (never on a live agent).

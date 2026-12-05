@@ -107,6 +107,10 @@ async fn deploy_loop(
     let mut created = false;
     let mut provisioned = false;
     let mut adopted_winner = false;
+    // Set once the platform has refused the legacy label spelling (a
+    // Sprites 2 org does): the create is then repeated with the portable
+    // labels alone.
+    let mut legacy_labels_refused = false;
     let mut last_probe: Option<ProbeReport> = None;
     // The resolved provision intent, computed at most once per deploy call
     // (see [`resolve_once`]). Caching it keeps the desired fingerprint
@@ -275,12 +279,40 @@ async fn deploy_loop(
                     ));
                 }
                 created = true;
+                // Both spellings where the platform takes them: the legacy
+                // one is what a Sprites 1 org's connector policy and an
+                // older provider binary match on, and a policy can name
+                // only one spelling. The org's generation cannot be read
+                // before its first sprite exists, so the platform's own
+                // refusal is what selects the portable set alone.
+                let mut labels = identity.labels();
+                if !legacy_labels_refused {
+                    labels.extend(identity.legacy_labels());
+                }
+                // The same refusal is the only evidence, before a sprite
+                // exists, of which generation this org is — and so the only
+                // point at which a creation config can be sent to a platform
+                // known to take one. A first attempt never carries it: that
+                // request is the one Sprites 1 has always accepted, and
+                // Sprites 1 documents no `config`.
+                let config = legacy_labels_refused.then(|| cfg.sprite_config());
                 match substrate
-                    .create_sprite(&sprite_name, &identity.labels())
+                    .create_sprite(&sprite_name, &labels, config.as_ref())
                     .await
                     .map_err(|SubstrateError(e)| e)?
                 {
                     CreateOutcome::Created(_) => {}
+                    CreateOutcome::LabelsRejected if !legacy_labels_refused => {
+                        // Not a spent attempt: nothing was created.
+                        created = false;
+                        legacy_labels_refused = true;
+                    }
+                    CreateOutcome::LabelsRejected => {
+                        return Err(format!(
+                            "Fly Sprites refused this provider's labels for {sprite_name:?} \
+                             as malformed, so the sprite was not created. Nothing was changed."
+                        ))
+                    }
                     // We lost: a concurrent deploy of this agent owns the
                     // sprite. It is still verified by the next iteration's
                     // label check, but from here we only observe it.

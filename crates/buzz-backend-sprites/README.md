@@ -318,12 +318,26 @@ document.
 **Identity and ownership.** The pubkey is derived from `private_key_nsec`
 before any network call; every name comes from it. The sprite is
 `buzz-agent-<first-12-hex>` — also the returned `agent_id`. Sprite labels
-carry `buzz.block.xyz/managed-by=buzz-backend-sprites`,
-`buzz.block.xyz/binding-version=1`, and the full 64-hex pubkey (sprite labels
-have no length cap, so nothing is truncated and there is no truncation
-collision to fence). Both the marker and the exact pubkey must match before
-the provider acts on a sprite; anything else is a hard error that changes
-nothing.
+carry a management marker, a binding version, and the full 64-hex pubkey, in
+two spellings, because the two platform generations do not accept the same
+strings:
+
+| | marker | version | pubkey |
+|---|---|---|---|
+| portable | `buzz.block.xyz.managed-by.buzz-backend-sprites` | `buzz.block.xyz.binding-version.1` | `buzz.block.xyz.agent-pubkey-hi.<first 32 hex>` and `buzz.block.xyz.agent-pubkey-lo.<last 32 hex>` |
+| legacy | `buzz.block.xyz/managed-by=buzz-backend-sprites` | `buzz.block.xyz/binding-version=1` | `buzz.block.xyz/agent-pubkey-full=<64 hex>` |
+
+A Sprites 2 org rejects a label containing `=` or `/`, and the longest label
+measured there is 67 characters, so the portable spelling uses only lowercase
+letters, digits, `.` and `-`, and carries the pubkey as two halves. Nothing is
+truncated in either spelling, so there is no truncation collision to fence. A
+new sprite is created with both; if the platform refuses the labels as
+malformed, the create is repeated once with the portable set alone. The legacy
+set stays on a Sprites 1 sprite because a connector's access policy requires
+every label it lists, so it can name only one spelling, and an older provider
+binary matches only the legacy one. Reads accept either spelling: the marker
+and the exact pubkey must both match before the provider acts on a sprite;
+anything else is a hard error that changes nothing.
 
 **"Started" means the harness is running.** Not "the sprite exists" and not
 "a session is listed" — sessions report client attachment, not process

@@ -376,6 +376,7 @@ impl Substrate for SpritesClient {
             (400, _) if message.to_ascii_lowercase().contains("already exists") => {
                 Ok(CreateOutcome::AlreadyExists)
             }
+            (400 | 422, _) if labels_rejected(&body) => Ok(CreateOutcome::LabelsRejected),
             (_, "sprite_creation_rate_limited") | (429, _) => {
                 let retry_after = body
                     .get("retry_after_seconds")
@@ -590,6 +591,16 @@ impl Substrate for SpritesClient {
     }
 }
 
+/// Whether a create's error body says the labels themselves were malformed.
+///
+/// Sprites 2 answers a label containing `=` or `/` with 400 and a message of
+/// the form `labels.0 has invalid format` (measured 2026-12-05). Which field
+/// of the body carries it was not recorded, so the whole body is searched.
+fn labels_rejected(body: &serde_json::Value) -> bool {
+    let text = body.to_string().to_ascii_lowercase();
+    text.contains("labels") && text.contains("invalid format")
+}
+
 fn sprite_meta(value: &serde_json::Value) -> SpriteMeta {
     SpriteMeta {
         name: value
@@ -707,6 +718,26 @@ mod tests {
         assert_eq!(meta.url_auth.as_deref(), Some("sprite"));
     }
 
+    /// Only a body that names the labels as malformed reads as a label
+    /// refusal; any other 400 keeps its own diagnosis.
+    #[test]
+    fn a_label_refusal_is_told_apart_from_other_bad_requests() {
+        for body in [
+            serde_json::json!({"error": "labels.3 has invalid format"}),
+            serde_json::json!({"message": "Labels.0 has invalid format"}),
+            serde_json::json!({"errors": [{"detail": "labels.4 has invalid format"}]}),
+        ] {
+            assert!(labels_rejected(&body), "{body}");
+        }
+        for body in [
+            serde_json::json!({"error": "name has invalid format"}),
+            serde_json::json!({"error": "sprite already exists"}),
+            serde_json::Value::Null,
+        ] {
+            assert!(!labels_rejected(&body), "{body}");
+        }
+    }
+
     /// An authentication rejection must name the source that produced the
     /// credential and a way forward — "401" alone sends a Finder-launched
     /// desktop user hunting through three possible sources.
@@ -759,9 +790,10 @@ mod tests {
             let cfg = crate::config::parse(&serde_json::Value::Null).unwrap();
             let client = SpritesClient::connect(&cfg).expect("no ambient credential");
             let name = format!("buzz-live-{}", std::process::id());
+            // The portable spelling: accepted by both platform generations.
             let labels = vec![
-                "buzz.block.xyz/managed-by=buzz-backend-sprites".to_string(),
-                format!("buzz.block.xyz/agent-pubkey-full={}", "a".repeat(64)),
+                "buzz.block.xyz.managed-by.buzz-backend-sprites".to_string(),
+                format!("buzz.block.xyz.agent-pubkey-hi.{}", "a".repeat(32)),
             ];
 
             // Absent → create → labels round-trip on a fresh GET.

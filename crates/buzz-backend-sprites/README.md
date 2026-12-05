@@ -359,10 +359,32 @@ clean shutdown would be resurrected. That also means indefinite lifetime
 crashes without resurrecting intentional exits, and no such supervisor exists
 here while the harness's clean-exit contract is unpinned upstream.
 
-**Signals reach the harness.** The launcher `exec`s the harness, so the pane
-process *is* `buzz-acp` — same PID, same fds, same children. A session kill
-(`signal=TERM`) lands on the harness itself, and its graceful drain runs
-before anything else happens.
+**Signals reach the harness.** The launcher `exec`s the harness, so the
+recorded PID *is* `buzz-acp` — same PID, same fds, same children. On Sprites 1
+that is also the session's pane process, so a session kill (`signal=TERM`)
+lands on the harness itself, and its graceful drain runs before anything else
+happens.
+
+**The harness leaves the launching session on Sprites 2.** A Sprites 2 sprite
+reaps a session: about 30 seconds after the connection that opened it closes,
+the platform SIGKILLs the session's whole process group. Measured 2026-12-05:
+no trappable signal comes first, `detachable=true` and
+`max_run_after_disconnect` change nothing, a keep-awake lease changes nothing,
+the sprite itself stays up, and a process in a session of its own is left
+alone. The provider hangs up as soon as the session exists, so a harness that
+stayed the pane process would live half a minute. On that generation — the one
+whose guest CLI answers a keep-awake `status` — the launcher, once it has won
+the election, runs itself again under `setsid` and that run becomes the
+harness; the pane exits 0. The election lock crosses on its descriptor, so
+there is no moment at which it is free.
+
+Two things follow. The session list stops being evidence about the harness
+there: the launcher's session ends at once (and stays listed, ended, for a
+short while). And the session's terminal is gone, so the harness's output goes
+to `~/.buzz/harness.log` — this run's, with the previous run's in
+`harness.log.1` — which the launcher trims to its last 4 MiB whenever it passes
+32 MiB. A Sprites 1 sprite is unchanged: it stays the pane process, and its
+output stays in the session.
 
 **Staying awake — and the reason it is load-bearing.** An agent's connection
 to the relay is *outbound*, and sprite idle detection does not count it. A
@@ -399,7 +421,8 @@ asks for it (`keepawake.sh --hold`, which retries briefly) before anything
 else that takes time, and otherwise fails the start — the deploy then reports
 a startup failure instead of success for an agent that would stop unreachable.
 The session that started the launcher is no cover: on Sprites 2 a detached
-session stops counting as activity once the provider hangs up. What covers the
+session does not count as activity, and is itself killed half a minute after
+the provider hangs up (see above). What covers the
 seconds before the hold is the deploy itself, which keeps probing — each probe
 is an exec — and reports a start only once the harness is running, which the
 hold precedes.

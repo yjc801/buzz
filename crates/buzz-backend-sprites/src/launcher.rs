@@ -211,8 +211,9 @@ mod tests {
         // Every hold operation lives in keepawake.sh, which knows both
         // platform generations. One spelled out here again would be a
         // second, in-session refresh loop, or a hold only one generation
-        // honours.
-        for own in ["/v1/tasks", "sprite-env", "api.sock"] {
+        // honours. (The launcher does read the lease's `status`, to learn
+        // whether it must leave its session; it never takes or drops one.)
+        for own in ["/v1/tasks", "api.sock", "keep-awake --for", "--release"] {
             assert!(
                 !LAUNCHER_SH.contains(own),
                 "the launcher holds the sprite awake on its own again ({own})"
@@ -665,8 +666,60 @@ mod tests {
         );
     }
 
+    /// On Sprites 2 the launcher runs itself again in a session of its own
+    /// before it does anything a harness depends on: the platform kills the
+    /// launching session's process group about 30 seconds after the provider
+    /// hangs up (measured). The order is what makes that safe — the election
+    /// first, so a loser still exits 3 to its caller and the lock crosses the
+    /// fork on fd 9; then the move; and only the run that will become the
+    /// harness reads the secret and records its PID.
+    #[test]
+    fn the_launcher_leaves_a_reaped_session_before_it_becomes_the_harness() {
+        let at = |needle: &str| {
+            LAUNCHER_SH
+                .find(needle)
+                .unwrap_or_else(|| panic!("the launcher no longer has {needle:?}"))
+        };
+        let guard = at(r#"if [ -z "${BUZZ_LAUNCHER_OWN_SESSION:-}" ]; then"#);
+        let election = at("flock -w 5 9");
+        let loser = at("exit 3");
+        let leave = at(r#"BUZZ_LAUNCHER_OWN_SESSION=1 exec setsid bash "$0" "$@""#);
+        let intake = at(r#". "$ENVF""#);
+        let breadcrumb = at(r#"echo "$SELF" >"$BUZZ/agent.pid""#);
+        assert!(
+            guard < election && election < loser && loser < leave,
+            "the election must be decided, in the session, before the launcher leaves it"
+        );
+        assert!(
+            leave < intake && leave < breadcrumb,
+            "the secret and the PID belong to the run that becomes the harness"
+        );
+        // The lock is opened once, by the run that holds the election. The
+        // run in its own session inherits that descriptor; opening the file
+        // again would contend with it.
+        let open_lock = r#"exec 9>"$BUZZ/agent.lock""#;
+        assert_eq!(LAUNCHER_SH.matches(open_lock).count(), 1);
+        assert!(guard < at(open_lock) && at(open_lock) < leave);
+        // Only where the platform has a keep-awake lease: a Sprites 1 sprite
+        // stays the pane process, as it always was.
+        let condition = at("if reaps_sessions; then");
+        assert!(election < condition && condition < leave);
+        assert!(LAUNCHER_SH.contains(r#"sprite-env keep-awake status"#));
+        // No terminal survives the move, so the output needs a home, and a
+        // file nothing trims is a disk that fills.
+        let line_end = leave + LAUNCHER_SH[leave..].find('\n').unwrap();
+        let line = &LAUNCHER_SH[leave..line_end];
+        assert!(
+            line.contains("</dev/null") && line.contains(r#">>"$HARNESS_LOG" 2>&1"#),
+            "the harness must not keep the session's terminal: {line}"
+        );
+        assert!(LAUNCHER_SH.contains("trim_harness_log || true"));
+    }
+
     /// The launcher must exec the harness personality (comm "buzz-acp") and
     /// end in exactly one exec — the signal-path argument depends on both.
+    /// (The move into its own session, above, starts the launcher over; it
+    /// is not a second way to become the harness.)
     #[test]
     fn launcher_execs_the_harness_as_its_last_act() {
         let exec_lines: Vec<&str> = LAUNCHER_SH

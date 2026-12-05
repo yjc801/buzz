@@ -840,7 +840,7 @@ mod tests {
             // The portable spelling: accepted by both platform generations.
             let labels = vec![
                 "buzz.block.xyz.managed-by.buzz-backend-sprites".to_string(),
-                format!("buzz.block.xyz.agent-pubkey-hi.{}", "a".repeat(32)),
+                format!("buzz.block.xyz.agent-pubkey.{}", "a".repeat(64)),
             ];
 
             // Absent → create → labels round-trip on a fresh GET.

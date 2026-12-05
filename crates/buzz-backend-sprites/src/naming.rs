@@ -8,11 +8,11 @@
 //! and the two platform generations do not accept the same strings, so this
 //! binding has two spellings of the same facts:
 //!
-//! - **Portable** (`key.value`): lowercase letters, digits, `.` and `-` only,
-//!   at most 63 characters. Sprites 2 rejects a label containing `=` or `/`
-//!   (400 "has invalid format") and the longest label measured there is 67
-//!   characters (2026-12-05), so the 64-hex pubkey travels as two 32-hex
-//!   halves. Every sprite this provider creates carries these.
+//! - **Portable** (`key.value`): lowercase letters, digits, `.` and `-` only.
+//!   Sprites 2 rejects a label containing `=` or `/` (400 "has invalid
+//!   format") and one over 128 bytes (both measured 2026-12-05); the longest
+//!   of these, the pubkey's, is 92. Every sprite this provider creates
+//!   carries these.
 //! - **Legacy** (`key=value` under `buzz.block.xyz/`): what every sprite
 //!   created before the portable spelling carries, and what a Sprites 1 org's
 //!   connector policy and an older provider binary match on. A new sprite gets
@@ -39,12 +39,10 @@ pub const LABEL_BINDING_VERSION: &str = "buzz.block.xyz.binding-version";
 /// mis-handle.
 pub const BINDING_VERSION: &str = "1";
 
-/// Label keys: the full 64-hex pubkey as its first and last 32 hex digits.
-/// Load-bearing — per §Deploy State Machine step 1 the two together MUST
-/// equal the derived pubkey before the provider no-ops against a sprite,
-/// provisions it, or returns its name.
-pub const LABEL_AGENT_PUBKEY_HI: &str = "buzz.block.xyz.agent-pubkey-hi";
-pub const LABEL_AGENT_PUBKEY_LO: &str = "buzz.block.xyz.agent-pubkey-lo";
+/// Label key carrying the full 64-hex pubkey. Load-bearing — per §Deploy
+/// State Machine step 1 this MUST equal the derived pubkey before the
+/// provider no-ops against a sprite, provisions it, or returns its name.
+pub const LABEL_AGENT_PUBKEY: &str = "buzz.block.xyz.agent-pubkey";
 
 /// The legacy spelling of the same three facts (`key=value`).
 const LEGACY_LABEL_MANAGED_BY: &str = "buzz.block.xyz/managed-by";
@@ -94,12 +92,10 @@ impl AgentIdentity {
     /// fingerprint lives in-VM (checkpoint restore rolls artifacts and record
     /// together).
     pub fn labels(&self) -> Vec<String> {
-        let (hi, lo) = self.pubkey_hex.split_at(32);
         vec![
             format!("{LABEL_MANAGED_BY}.{MANAGED_BY}"),
             format!("{LABEL_BINDING_VERSION}.{BINDING_VERSION}"),
-            format!("{LABEL_AGENT_PUBKEY_HI}.{hi}"),
-            format!("{LABEL_AGENT_PUBKEY_LO}.{lo}"),
+            format!("{LABEL_AGENT_PUBKEY}.{}", self.pubkey_hex),
         ]
     }
 
@@ -119,13 +115,13 @@ impl AgentIdentity {
     /// Machine step 1 + the auto-repair fence). `true` only when the sprite
     /// carries BOTH our management marker and the exact full pubkey, each in
     /// either spelling. Identity evidence without ownership evidence — or
-    /// vice versa, or half a pubkey — fails closed to the operator.
+    /// vice versa — fails closed to the operator.
     pub fn verify_labels(&self, labels: &[String]) -> bool {
         let has = |label: &String| labels.iter().any(|l| l == label);
         let portable = self.labels();
         let legacy = self.legacy_labels();
         let marker = has(&portable[0]) || has(&legacy[0]);
-        let pubkey = (has(&portable[2]) && has(&portable[3])) || has(&legacy[2]);
+        let pubkey = has(&portable[2]) || has(&legacy[2]);
         marker && pubkey
     }
 }
@@ -199,16 +195,22 @@ mod tests {
     }
 
     /// The portable spelling is what a Sprites 2 org accepts: no `=` or `/`
-    /// (rejected there with 400 "has invalid format"), and nothing longer
-    /// than the 67 characters measured to be accepted (2026-12-05).
+    /// (rejected there with 400 "has invalid format"), and nothing over the
+    /// 128 bytes it allows a label (both measured 2026-12-05).
     #[test]
     fn portable_labels_use_only_characters_both_generations_accept() {
         let id = identity();
         let labels = id.labels();
-        assert!(labels.contains(&format!("{LABEL_MANAGED_BY}.{MANAGED_BY}")));
-        assert!(labels.contains(&format!("{LABEL_BINDING_VERSION}.{BINDING_VERSION}")));
+        assert_eq!(
+            labels,
+            [
+                "buzz.block.xyz.managed-by.buzz-backend-sprites".to_string(),
+                "buzz.block.xyz.binding-version.1".to_string(),
+                format!("buzz.block.xyz.agent-pubkey.{}", id.pubkey_hex()),
+            ]
+        );
         for label in &labels {
-            assert!(label.len() <= 63, "{label} is {} characters", label.len());
+            assert!(label.len() <= 128, "{label} is {} bytes", label.len());
             assert!(
                 label
                     .chars()
@@ -216,19 +218,6 @@ mod tests {
                 "{label} has a character Sprites 2 is not known to accept"
             );
         }
-        // The two halves are the whole pubkey, in order.
-        let half = |key: &str| {
-            let prefix = format!("{key}.");
-            labels
-                .iter()
-                .find_map(|l| l.strip_prefix(&prefix))
-                .unwrap_or_else(|| panic!("no {key} label"))
-                .to_string()
-        };
-        assert_eq!(
-            half(LABEL_AGENT_PUBKEY_HI) + &half(LABEL_AGENT_PUBKEY_LO),
-            id.pubkey_hex()
-        );
     }
 
     /// The legacy spelling is byte-for-byte what earlier providers wrote:
@@ -267,11 +256,9 @@ mod tests {
         assert!(!id.verify_labels(&id.labels()[2..]));
         assert!(!id.verify_labels(&id.legacy_labels()[2..]));
 
-        // Half a pubkey is not a pubkey: our marker and first half, beside
-        // another agent's second half.
-        let mut half = id.labels();
-        half[3] = other.labels()[3].clone();
-        assert!(!id.verify_labels(&half));
+        // One spelling's marker with the other spelling's pubkey is still
+        // both facts.
+        assert!(id.verify_labels(&[id.labels()[0].clone(), id.legacy_labels()[2].clone()]));
 
         // Neither.
         assert!(!id.verify_labels(&["user-label".to_string()]));

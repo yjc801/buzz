@@ -664,8 +664,11 @@ fn an_unverified_sprite_is_a_hard_error_with_zero_mutation() {
             "f".repeat(64)
         )],
         vec!["buzz.block.xyz.managed-by.buzz-backend-sprites".to_string()],
-        // Our marker beside only half of our pubkey.
-        identity().labels()[..3].to_vec(),
+        // Our marker beside another agent's pubkey.
+        vec![
+            identity().labels()[0].clone(),
+            format!("buzz.block.xyz.agent-pubkey.{}", "f".repeat(64)),
+        ],
     ] {
         let fake = Fake::new(FakeState {
             sprite: Some(SpriteMeta {

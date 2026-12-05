@@ -324,15 +324,16 @@ strings:
 
 | | marker | version | pubkey |
 |---|---|---|---|
-| portable | `buzz.block.xyz.managed-by.buzz-backend-sprites` | `buzz.block.xyz.binding-version.1` | `buzz.block.xyz.agent-pubkey-hi.<first 32 hex>` and `buzz.block.xyz.agent-pubkey-lo.<last 32 hex>` |
+| portable | `buzz.block.xyz.managed-by.buzz-backend-sprites` | `buzz.block.xyz.binding-version.1` | `buzz.block.xyz.agent-pubkey.<64 hex>` |
 | legacy | `buzz.block.xyz/managed-by=buzz-backend-sprites` | `buzz.block.xyz/binding-version=1` | `buzz.block.xyz/agent-pubkey-full=<64 hex>` |
 
-A Sprites 2 org rejects a label containing `=` or `/`, and the longest label
-measured there is 67 characters, so the portable spelling uses only lowercase
-letters, digits, `.` and `-`, and carries the pubkey as two halves. Nothing is
+A Sprites 2 org rejects a label containing `=` or `/`, and one over 128 bytes
+(both measured), so the portable spelling uses only lowercase letters, digits,
+`.` and `-`; its longest label, the pubkey's, is 92 bytes. Nothing is
 truncated in either spelling, so there is no truncation collision to fence. A
 new sprite is created with both; if the platform refuses the labels as
-malformed, the create is repeated once with the portable set alone. The legacy
+malformed (400, naming the label, and creating nothing — measured), the create
+is repeated once with the portable set alone. The legacy
 set stays on a Sprites 1 sprite because a connector's access policy requires
 every label it lists, so it can name only one spelling, and an older provider
 binary matches only the legacy one. Reads accept either spelling: the marker

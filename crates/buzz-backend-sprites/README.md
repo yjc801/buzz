@@ -329,7 +329,7 @@ nothing.
 "a session is listed" — sessions report client attachment, not process
 liveness. An in-VM probe reports three independent signals (an election lock,
 the locked PID's process name, the recorded generation), plus whether the
-generation's keep-awake lease is held; started means the
+generation's keep-awake hold is in place; started means the
 lock is held *and* the process is `buzz-acp`. Permission to start requires all
 the negatives, so a mixed reading (the launcher's pre-exec window, teardown
 lag) polls rather than risking a double start. The deploy response's
@@ -365,32 +365,60 @@ process *is* `buzz-acp` — same PID, same fds, same children. A session kill
 before anything else happens.
 
 **Staying awake — and the reason it is load-bearing.** An agent's connection
-to the relay is *outbound*, and sprite idle detection counts only inbound
-traffic, exec sessions, and tasks. A paused agent is unreachable, since nothing
-external would ever wake it. The launcher therefore holds a Tasks-API lease
-(5 minutes, refreshed every 60 seconds, named for the attempt's generation)
-for as long as the harness lives, and releases it when the harness exits — a
-crash costs at most one lease period of compute. The generation-scoped name
-means a predecessor's late-waking heartbeat can only ever delete its *own*
-attempt's hold, never a successor's. The *first* hold is mandatory: idle detection can pause a quiet
-sprite in about 30 seconds, faster than the 60-second refresh loop could
-recover, so the launcher retries the initial acquisition briefly and
-otherwise fails the start — the deploy then reports a startup failure
-instead of success for an agent that would hibernate unreachable.
+to the relay is *outbound*, and sprite idle detection does not count it. A
+stopped agent is unreachable, since nothing external would ever wake it. The
+launcher therefore takes a keep-awake hold for as long as the harness lives
+(five minutes, renewed every 60 seconds) and gives it up when the harness
+exits — a crash costs at most one hold period of compute.
 
-The refresh loop (`keepawake.sh`) runs in its own session, detached from the
+What the hold is depends on the platform generation, and `keepawake.sh` is the
+one place that knows both:
+
+| | Sprites 1 | Sprites 2 |
+|---|---|---|
+| the hold | a task named for the attempt's generation, on the in-sprite Tasks API (`/v1/tasks` on `/.sprite/api.sock`) | the sprite's one keep-awake lease, through the guest CLI (`sprite-env keep-awake --for 5m`, `--release`, `status`); the Tasks API answers 404 |
+| an idle sprite | is frozen: its processes resume when it wakes | is stopped: its processes are killed about 30 seconds after the last exec ends |
+| limit | — | a lease lasts at most an hour, so the renewal must stay well inside it |
+
+Nothing asks which generation a sprite is. The lease is tried first and counts
+only on evidence — its own status shows an expiry in the future — so a guest
+CLI that does not know the command is never mistaken for a hold; the task is
+the fallback. The probe applies the same rule and is self-contained, because
+it also runs against a half-provisioned sprite.
+
+A task's generation-scoped name means a predecessor's late-waking loop can
+only ever delete its *own* attempt's hold, never a successor's. The lease has
+no name to scope, so the same guarantee is stated: a loop releases the lease
+only while its generation is still the recorded one, under the lock a first
+hold is taken under. A successor records its generation before it takes its
+hold, so either its hold comes after the release or the release is skipped.
+
+The *first* hold is mandatory: idle detection can stop a quiet sprite in about
+30 seconds, faster than the 60-second renewal could recover, so the launcher
+asks for it (`keepawake.sh --hold`, which retries briefly) before anything
+else that takes time, and otherwise fails the start — the deploy then reports
+a startup failure instead of success for an agent that would stop unreachable.
+The session that started the launcher is no cover: on Sprites 2 a detached
+session stops counting as activity once the provider hangs up. What covers the
+seconds before the hold is the deploy itself, which keeps probing — each probe
+is an exec — and reports a start only once the harness is running, which the
+hold precedes.
+
+The renewing loop (`keepawake.sh`) runs in its own session, detached from the
 harness, and its loss is detected rather than assumed away: the probe also
-reports whether the generation's lease is held, and a deploy that finds a
-running harness *without* its lease restarts the loop (row 4b) instead of
-reporting a healthy no-op. Without that, a heartbeat that died beside a live
+reports whether the hold is in place, and a deploy that finds a
+running harness *without* it restarts the loop (row 4b) instead of
+reporting a healthy no-op. Without that, a loop that died beside a live
 harness left the sprite to be frozen mid-turn whenever no request was live —
 observed in production as turns stalling for hours and then hitting the
 maximum turn duration. The restart (`keepawake.sh --restore`) does not defer
-to a loop that still holds the single-instance lock — a missing lease means
+to a loop that still holds the single-instance lock — a missing hold means
 that loop is not renewing (stopped, hung, or stuck through an outage) — so it
-evicts it, starts a fresh one, and succeeds only once the lease is back; a
+evicts it, starts a fresh one, and succeeds only once the hold is back; a
 restore that cannot bring it back fails the deploy rather than reporting a
-healthy agent that will freeze. It touches nothing the agent can observe.
+healthy agent that will freeze. It touches nothing the agent can observe. On
+Sprites 2 a harness that outlives its hold is killed rather than frozen, so
+there the next deploy finds it stopped and starts it again.
 
 **Secrets.** The agent's key travels as WebSocket *data* (exec stdin frames)
 into a `/dev/shm` file — RAM-backed, mode 0600, named for the attempt — which

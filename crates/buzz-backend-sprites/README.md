@@ -267,17 +267,18 @@ policy confines it to this provider's sprites — `allow_all` off, no
 rejects that spelling, `buzz.block.xyz.managed-by.buzz-backend-sprites`. A
 policy requires every label it lists, so it names one of the two.
 
-Where the collector finds the connection depends on the platform generation.
-A Sprites 1 sprite asks the gateway (`/v1/gateway/list`). A Sprites 2 sprite
-gets 404 there, so the collector falls back to the discovery document on the
-in-sprite socket (`GET http://sprite/v1/discovery`). **That fallback has not
-been exercised against a real connector**: the document has only been seen
-with none in it, so the collector reads a `connectors` member as a list, an
-object keyed by id, or an object of lists keyed by provider, matches
-`display_name` or `name`, and takes the gateway address from
-`gateway_base_url` or builds `/v1/gateway/s3_object_store/<id>`. A connector
-whose access policy the document does not show is treated as unconfined, and
-nothing is sent. One connection serves the
+Where the collector reads the list of connections depends on the platform
+generation. A Sprites 1 sprite asks the public API host
+(`https://api.sprites.dev/v1/gateway/list`). A Sprites 2 sprite gets 404
+there, so the collector asks the in-sprite host instead
+(`http://sprite.internal/v1/gateway/list`), which answers the same
+`connections` list (measured). **What a connection looks like in that list has
+not been seen**: the org it was read in had none. The collector expects the
+Sprites 1 entry — `display_name`, `access_policy`, `gateway_base_url` — and
+fails closed on anything else: a connection whose access policy the list does
+not show is treated as unconfined, a gateway address that is neither `https://`
+nor at `http://sprite.internal/` is not one it will send to, and in either case
+nothing is sent and the collector's log says which. One connection serves the
 whole fleet: the bucket holds every agent's plaintext transcripts (channel
 content and tool output) and the gateway accepts any key, so every agent's
 sprite can read and overwrite every agent's prefix. The label keeps the org's

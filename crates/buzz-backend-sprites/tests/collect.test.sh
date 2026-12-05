@@ -25,9 +25,9 @@
 #     what the harness wrote without it, keeping those local copies aside.
 #
 #   * the connection is found on either platform generation — the gateway's
-#     list on Sprites 1, the in-sprite discovery document where that list
-#     answers 404 (Sprites 2) — and a connector whose policy cannot be read
-#     is as good as unconfined.
+#     list at the public API host on Sprites 1, at the in-sprite host where
+#     the first answers 404 (Sprites 2) — and a connection whose policy
+#     cannot be read is as good as unconfined.
 #
 # The scenario is the real script under a private HOME and a stub `curl`
 # standing in for the Sprites gateway and the object store behind it.
@@ -44,10 +44,10 @@ GEN="ct$$x"
 PK="ab12cd34"
 GW="https://gw.test/v1/gateway/s3_object_store/conn"
 
-# The stub gateway and object store. The gateway's list answers from
+# The stub gateway and object store. The public API host's list answers from
 # $CS/connections, or with a 404 once `no_gateway_list` exists (a Sprites 2
-# sprite); the in-sprite discovery document answers from $CS/discovery, or
-# with a 404 when there is none (a Sprites 1 sprite). PUT -T stores the body
+# sprite); the in-sprite host's list answers from $CS/internal, and cannot be
+# reached when there is none (a Sprites 1 sprite). PUT -T stores the body
 # under $CS/store/<key> and counts it; GET ?list-type=2 lists; GET <key>
 # answers 200 or 404 like the gateway; DELETE removes. `fail_put` fails every
 # PUT, `fail_idx` the snapshot index PUT, `fail_get` every object GET.
@@ -61,18 +61,18 @@ while [ $# -gt 0 ]; do
         -T) up=$2; m=PUT; shift ;;
         -o) out=$2; shift ;;
         -w) w=1; shift ;;
-        -H|--max-time|--retry|--max-filesize|--unix-socket) shift ;;
+        -H|--max-time|--retry|--max-filesize) shift ;;
         https://*|http://*) url=$1 ;;
     esac
     shift
 done
 case "$url" in
-    */v1/gateway/list)
+    https://api.sprites.dev/v1/gateway/list)
         [ -e "$CS/no_gateway_list" ] && exit 22
         cat "$CS/connections"; exit 0 ;;
-    http://sprite/v1/discovery)
-        [ -e "$CS/discovery" ] || exit 22
-        cat "$CS/discovery"; exit 0 ;;
+    http://sprite.internal/v1/gateway/list)
+        [ -e "$CS/internal" ] || exit 6
+        cat "$CS/internal"; exit 0 ;;
 esac
 key=${url#*/conn/}
 case "$m" in
@@ -469,7 +469,7 @@ mv "$T/latest.keep" "$CS/store/agents/$PK/memory/latest.tar.gz"
 #     does not sends nothing.
 MB2="buzz.block.xyz.managed-by.buzz-backend-sprites"
 SCOPED2='{"sprite_labels":["'$MB2'"]}'
-ENTRY='"provider":"s3_object_store","display_name":"agent-memories","access_policy":'$SCOPED2
+IGW="http://sprite.internal/v1/gateway/s3_object_store/conn"
 sent=0
 found() { # <label> — the pass sends a transcript it has not sent before
     sent=$((sent + 1))
@@ -484,29 +484,34 @@ unfound() { # <label> <log line> — the pass fails, sends nothing, and says why
     run
     check "$1 collects nothing" '[ "$rc" -ne 0 ] && [ ! -s "$CS/puts" ] && grep -q "$why" "$T/log"'
 }
+# The in-sprite list, in the shape a Sprites 2 sprite answered (2026-12-05):
+# `connections` beside `restricted` and `available`. <rest> completes the one
+# connection's entry.
+internal() { # <rest of the entry's JSON members, each led by a comma>
+    printf '{"connections":[{"provider":"s3_object_store","display_name":"agent-memories"%s}],"restricted":[],"available":[{"provider":"s3_object_store","display_name":"S3-compatible Object Store"}]}\n' "$1" >"$CS/internal"
+}
 conn "$SCOPED2" agent-memories >"$CS/connections"
-found "a gateway connection confined by the portable label"
+found "a connection confined by the portable label"
 touch "$CS/no_gateway_list"
-unfound "a sprite with neither a gateway list nor a discovery document" "gateway discovery failed"
-printf '{"connectors":[{%s,"gateway_base_url":"%s/"}]}\n' "$ENTRY" "$GW" >"$CS/discovery"
-found "a discovery document listing connectors"
-printf '{"data":{"connectors":{"conn":{%s}}}}\n' "$ENTRY" >"$CS/discovery"
-found "a discovery document keying connectors by id, under data"
-printf '{"connectors":{"s3_object_store":[{"id":"conn","display_name":"agent-memories","access_policy":%s}]}}\n' "$SCOPED2" >"$CS/discovery"
-found "a discovery document grouping connectors by provider"
-printf '{"connectors":{"conn":{"provider":"s3_object_store","name":"agent-memories","access_policy":%s}}}\n' "$SCOPED" >"$CS/discovery"
-found "a connector named by name, confined by the legacy label"
-printf '{"connectors":{}}\n' >"$CS/discovery"
-unfound "a discovery document with no connectors" "no s3_object_store connection named"
-printf '{"connectors":[{"provider":"s3_object_store","display_name":"agent-memories","id":"conn"}]}\n' >"$CS/discovery"
-unfound "a connector that does not show its policy" "does not show its access policy"
-printf '{"connectors":[{%s}]}\n' "$ENTRY" >"$CS/discovery"
-unfound "a connector with no gateway address" "has no gateway address"
-printf '{"connectors":[{"provider":"s3_object_store","display_name":"agent-memories","id":"conn","access_policy":{"allow_all":true,"sprite_labels":["%s"]}}]}\n' "$MB2" >"$CS/discovery"
-unfound "an allow_all connector in a discovery document" "is not confined to sprite_labels"
-printf '["connectors"]\n' >"$CS/discovery"
-unfound "a discovery document of another shape" "no s3_object_store connection named"
-rm -f "$CS/no_gateway_list" "$CS/discovery"
+unfound "a sprite with a list at neither host" "gateway discovery failed"
+internal ',"access_policy":'"$SCOPED2"',"gateway_base_url":"'"$IGW"'/"'
+found "the in-sprite list, sending to an in-sprite gateway address"
+internal ',"access_policy":'"$SCOPED"',"gateway_base_url":"'"$GW"'"'
+found "the in-sprite list, confined by the legacy label"
+printf '{"connections":[],"restricted":[],"available":[{"provider":"s3_object_store","display_name":"agent-memories"}]}\n' >"$CS/internal"
+unfound "a provider that is only available, not connected," "no s3_object_store connection named"
+internal ',"gateway_base_url":"'"$IGW"'"'
+unfound "a connection that does not show its policy" "does not show its access policy"
+internal ',"access_policy":'"$SCOPED2"
+unfound "a connection with no gateway address" "names no gateway address"
+internal ',"access_policy":{"allow_all":true,"sprite_labels":["'"$MB2"'"]},"gateway_base_url":"'"$IGW"'"'
+unfound "an allow_all connection on the in-sprite list" "is not confined to sprite_labels"
+# (A repeated log line is said once, so the two address cases are kept apart.)
+internal ',"access_policy":'"$SCOPED2"',"gateway_base_url":"http://elsewhere.test/v1/gateway/s3_object_store/conn"'
+unfound "a gateway address that is neither TLS nor in-sprite" "names no gateway address"
+printf '["connections"]\n' >"$CS/internal"
+unfound "an in-sprite list of another shape" "gateway discovery failed"
+rm -f "$CS/no_gateway_list" "$CS/internal"
 
 rm -rf "$T" "/dev/shm/buzz-collect.${GEN}.note" "/dev/shm/buzz-collect.${GEN}.note.held"
 echo "$pass passed, $fail failed"

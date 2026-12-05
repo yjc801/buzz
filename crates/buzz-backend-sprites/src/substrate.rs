@@ -18,7 +18,7 @@ pub struct SpriteMeta {
     /// `cold` | `warm` | `running` (informational — never a classification
     /// input on its own; the probe is the truth about the harness).
     pub status: String,
-    /// Flat `key=value` strings (see `naming`).
+    /// Flat strings, in either label spelling (see `naming`).
     pub labels: Vec<String>,
     /// `sprite` | `public` — asserted back to `sprite` during provision.
     pub url_auth: Option<String>,
@@ -59,6 +59,9 @@ pub enum CreateOutcome {
     ConcurrentLimit {
         message: String,
     },
+    /// The platform refused the label set as malformed and created nothing.
+    /// A Sprites 2 org answers this to the legacy `key=value` spelling.
+    LabelsRejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

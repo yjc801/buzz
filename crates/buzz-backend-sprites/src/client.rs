@@ -16,7 +16,8 @@
 use crate::config::ProviderConfig;
 use crate::credentials;
 use crate::substrate::{
-    CreateOutcome, ExecResult, SessionMeta, SpriteMeta, Substrate, SubstrateError, UrlAuth,
+    CreateOutcome, ExecResult, SessionMeta, SpriteConfig, SpriteMeta, Substrate, SubstrateError,
+    UrlAuth,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::time::{Duration, Instant};
@@ -329,13 +330,9 @@ impl Substrate for SpritesClient {
         &self,
         name: &str,
         labels: &[String],
+        config: Option<&SpriteConfig>,
     ) -> Result<CreateOutcome, SubstrateError> {
-        let body = serde_json::json!({
-            "name": name,
-            "labels": labels,
-            "url_settings": {"auth": UrlAuth::Sprite.as_str()},
-            "wait_for_capacity": true,
-        });
+        let body = create_body(name, labels, config);
         let response = self
             .http
             .post(self.rest("/sprites"))
@@ -599,6 +596,25 @@ fn parse_error_body(text: &str) -> serde_json::Value {
     }
 }
 
+/// The create request. Without a `config` it is byte-for-byte what this
+/// provider has always sent, which is the only shape a Sprites 1 org has
+/// been seen to accept.
+fn create_body(name: &str, labels: &[String], config: Option<&SpriteConfig>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "name": name,
+        "labels": labels,
+        "url_settings": {"auth": UrlAuth::Sprite.as_str()},
+        "wait_for_capacity": true,
+    });
+    if let Some(config) = config {
+        body["config"] = serde_json::json!({
+            "idle_timeout_ms": u64::try_from(config.idle_timeout.as_millis()).unwrap_or(u64::MAX),
+            "max_ram_gb": config.memory_gb,
+        });
+    }
+    body
+}
+
 /// Whether a create's error body says the labels themselves were malformed.
 ///
 /// Sprites 2 answers a label containing `=` or `/` with 400 and this body
@@ -741,6 +757,39 @@ mod tests {
         assert_eq!(meta.url_auth.as_deref(), Some("sprite"));
     }
 
+    /// Without a config the create request is exactly what it was before a
+    /// config could be sent — the one shape Sprites 1 is known to accept.
+    /// With one, the two settings ride under `config` in the platform's
+    /// units, the shape a Sprites 2 org accepted and echoed back (measured
+    /// 2026-12-05 with these values).
+    #[test]
+    fn the_create_request_carries_a_config_only_when_given_one() {
+        let labels = vec!["a.b".to_string()];
+        assert_eq!(
+            create_body("buzz-agent-0123456789ab", &labels, None),
+            serde_json::json!({
+                "name": "buzz-agent-0123456789ab",
+                "labels": ["a.b"],
+                "url_settings": {"auth": "sprite"},
+                "wait_for_capacity": true,
+            })
+        );
+        let config = SpriteConfig {
+            idle_timeout: Duration::from_secs(120),
+            memory_gb: 8,
+        };
+        assert_eq!(
+            create_body("buzz-agent-0123456789ab", &labels, Some(&config)),
+            serde_json::json!({
+                "name": "buzz-agent-0123456789ab",
+                "labels": ["a.b"],
+                "url_settings": {"auth": "sprite"},
+                "wait_for_capacity": true,
+                "config": {"idle_timeout_ms": 120_000, "max_ram_gb": 8},
+            })
+        );
+    }
+
     /// Only a body that names the labels as malformed reads as a label
     /// refusal; any other 400 keeps its own diagnosis.
     #[test]
@@ -845,7 +894,7 @@ mod tests {
 
             // Absent → create → labels round-trip on a fresh GET.
             assert_eq!(client.get_sprite(&name).await.unwrap(), None);
-            let created = client.create_sprite(&name, &labels).await.unwrap();
+            let created = client.create_sprite(&name, &labels, None).await.unwrap();
             let CreateOutcome::Created(meta) = created else {
                 panic!("expected Created, got {created:?}");
             };
@@ -859,7 +908,7 @@ mod tests {
             assert_eq!(fetched.url_auth.as_deref(), Some("sprite"));
 
             // Idempotent create: second POST reports the taken name.
-            let raced = client.create_sprite(&name, &labels).await.unwrap();
+            let raced = client.create_sprite(&name, &labels, None).await.unwrap();
             assert_eq!(raced, CreateOutcome::AlreadyExists, "duplicate create");
 
             // Non-TTY exec with stdin streamed as data frames.

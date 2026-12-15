@@ -6,13 +6,36 @@
 //! credential`, so no credential-shaped field could exist even by accident;
 //! every field name below is chosen to pass that lint.
 
+use crate::substrate::SpriteConfig;
 use serde_json::json;
+use std::time::Duration;
 
 /// Default inactivity bound (seconds): the I5 opt-in, matching the Kubernetes
 /// binding for cross-binding behavior parity. Feeds
 /// `BUZZ_ACP_EXIT_AFTER_INACTIVITY` directly — the config field and that env
 /// var are one knob, not two.
 pub const DEFAULT_INACTIVITY_SECONDS: u64 = 7200;
+
+/// How long a new sprite keeps running once nothing holds it awake, on a
+/// platform generation that lets a create say so (see
+/// [`ProviderConfig::sprite_config`]).
+///
+/// Sprites 2 stops an idle sprite after 30 seconds by default, and a stop
+/// there kills every process. That is shorter than this provider's own
+/// shutdown: the keeper notices a harness exit within a minute and lets the
+/// hold go, and the collector's last pass starts within a minute of the same
+/// exit, on its own timer. Two minutes lets that pass start and run before
+/// the sprite is stopped under it.
+pub const DEFAULT_SPRITE_IDLE_SECONDS: u64 = 120;
+/// The platform's own bounds for the idle timeout: ten seconds to a day.
+const SPRITE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 10..=86_400;
+
+/// Memory for a new sprite, in GiB, on a generation that lets a create say
+/// so. Sprites 2 gives 4 by default; an agent runs a coding runtime and its
+/// builds beside the harness.
+pub const DEFAULT_SPRITE_MEMORY_GB: u64 = 8;
+/// The platform's upper bound for memory.
+const SPRITE_MEMORY_GB_RANGE: std::ops::RangeInclusive<u64> = 1..=32;
 
 /// The GitHub release tag sprig artifacts are fetched from. `sprig-latest` is
 /// a *rolling* release: upstream re-publishes it on every commit, which is
@@ -89,6 +112,46 @@ pub struct ProviderConfig {
     /// shell already exposes the agent's key, so this widens what the
     /// agent may do, not who may reach it.
     pub preapprove_agent_tools: bool,
+    /// Idle timeout asked for when the sprite is created. See
+    /// [`ProviderConfig::sprite_config`] for when it is sent at all.
+    pub sprite_idle_seconds: u64,
+    /// Memory in GiB asked for when the sprite is created.
+    pub sprite_memory_gb: u64,
+}
+
+impl ProviderConfig {
+    /// The resources and idle policy a new sprite is created with.
+    ///
+    /// Applies at creation only: an existing sprite keeps what it has, and
+    /// nothing here is re-asserted on a later deploy. And it is sent only to
+    /// a platform generation known to take it — the deploy loop decides, see
+    /// `reconcile`.
+    pub fn sprite_config(&self) -> SpriteConfig {
+        SpriteConfig {
+            idle_timeout: Duration::from_secs(self.sprite_idle_seconds),
+            memory_gb: self.sprite_memory_gb,
+        }
+    }
+}
+
+/// Read an optional integer that must fall inside the platform's own range,
+/// so an out-of-range value is refused here with the field named instead of
+/// by a create call, after the deploy has started.
+fn bounded_u64(
+    cfg: &serde_json::Value,
+    field: &str,
+    range: std::ops::RangeInclusive<u64>,
+    default: u64,
+) -> Result<u64, String> {
+    let value = optional_u64(cfg, field)?.unwrap_or(default);
+    if !range.contains(&value) {
+        return Err(format!(
+            "provider_config.{field} must be between {} and {}, got {value}",
+            range.start(),
+            range.end()
+        ));
+    }
+    Ok(value)
 }
 
 /// Read an optional string field. Empty and whitespace-only collapse to
@@ -213,6 +276,18 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
         install_claude_adapter: optional_bool(cfg, "install_claude_adapter")?.unwrap_or(true),
         install_codex_adapter: optional_bool(cfg, "install_codex_adapter")?.unwrap_or(true),
         preapprove_agent_tools: optional_bool(cfg, "preapprove_agent_tools")?.unwrap_or(true),
+        sprite_idle_seconds: bounded_u64(
+            cfg,
+            "sprite_idle_seconds",
+            SPRITE_IDLE_SECONDS_RANGE,
+            DEFAULT_SPRITE_IDLE_SECONDS,
+        )?,
+        sprite_memory_gb: bounded_u64(
+            cfg,
+            "sprite_memory_gb",
+            SPRITE_MEMORY_GB_RANGE,
+            DEFAULT_SPRITE_MEMORY_GB,
+        )?,
     })
 }
 
@@ -264,6 +339,18 @@ pub fn config_schema() -> serde_json::Value {
                 "title": "Let the agent use its tools",
                 "default": true,
                 "description": "Pre-approves the agent's tools inside the sprite: Claude Code gets shell/file/fetch allow rules, Codex starts in full-access mode. Without this the agent cannot act — the harness denies every permission request and there is nobody to ask. Turn off for a converse-only agent: the Claude rules are removed and Codex starts read-only."
+            },
+            "sprite_idle_seconds": {
+                "type": "number",
+                "title": "Sprite idle timeout (seconds)",
+                "default": DEFAULT_SPRITE_IDLE_SECONDS,
+                "description": "Sprites 2 only, and only when the sprite is created: how long it keeps running after the agent has stopped before the platform stops it. 10 to 86400."
+            },
+            "sprite_memory_gb": {
+                "type": "number",
+                "title": "Sprite memory (GiB)",
+                "default": DEFAULT_SPRITE_MEMORY_GB,
+                "description": "Sprites 2 only, and only when the sprite is created: memory for the sprite. 1 to 32."
             }
         }
     })
@@ -302,6 +389,52 @@ mod tests {
         // Null (the serde default for an absent provider_config) behaves the
         // same as {} — the desktop may omit the field entirely.
         assert_eq!(parse(&serde_json::Value::Null).unwrap(), cfg);
+    }
+
+    /// The creation config has baked defaults, takes the same number
+    /// spellings as every other numeric field, and refuses a value the
+    /// platform would refuse — here, with the field named, rather than as a
+    /// failed create in the middle of a deploy.
+    #[test]
+    fn sprite_resources_default_and_are_bounded_by_the_platform() {
+        let cfg = parse(&json!({})).unwrap();
+        assert_eq!(cfg.sprite_idle_seconds, DEFAULT_SPRITE_IDLE_SECONDS);
+        assert_eq!(cfg.sprite_memory_gb, DEFAULT_SPRITE_MEMORY_GB);
+        assert_eq!(
+            cfg.sprite_config(),
+            SpriteConfig {
+                idle_timeout: Duration::from_secs(120),
+                memory_gb: 8,
+            }
+        );
+
+        let cfg = parse(&json!({"sprite_idle_seconds": "600", "sprite_memory_gb": 16})).unwrap();
+        assert_eq!(cfg.sprite_config().idle_timeout, Duration::from_secs(600));
+        assert_eq!(cfg.sprite_config().memory_gb, 16);
+        // A cleared form field is the default, not zero.
+        let cfg = parse(&json!({"sprite_idle_seconds": "", "sprite_memory_gb": ""})).unwrap();
+        assert_eq!(cfg.sprite_idle_seconds, DEFAULT_SPRITE_IDLE_SECONDS);
+        assert_eq!(cfg.sprite_memory_gb, DEFAULT_SPRITE_MEMORY_GB);
+
+        for (bad, field) in [
+            (json!({"sprite_idle_seconds": 9}), "sprite_idle_seconds"),
+            (
+                json!({"sprite_idle_seconds": 86_401}),
+                "sprite_idle_seconds",
+            ),
+            (json!({"sprite_memory_gb": 0}), "sprite_memory_gb"),
+            (json!({"sprite_memory_gb": 33}), "sprite_memory_gb"),
+            (json!({"sprite_memory_gb": 2.5}), "sprite_memory_gb"),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert!(err.contains(field), "{bad}: {err}");
+        }
+        for edge in [
+            json!({"sprite_idle_seconds": 10, "sprite_memory_gb": 1}),
+            json!({"sprite_idle_seconds": 86_400, "sprite_memory_gb": 32}),
+        ] {
+            parse(&edge).unwrap();
+        }
     }
 
     #[test]
@@ -435,6 +568,8 @@ mod tests {
                 "preapprove_agent_tools",
                 "sprig_sha256",
                 "sprig_version",
+                "sprite_idle_seconds",
+                "sprite_memory_gb",
             ]
         );
         assert_eq!(schema["required"], json!([]));

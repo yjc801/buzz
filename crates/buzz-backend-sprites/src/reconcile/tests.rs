@@ -3,7 +3,7 @@
 //! recorded and assertable.
 
 use super::*;
-use crate::substrate::ExecResult;
+use crate::substrate::{ExecResult, SpriteConfig};
 use std::cell::RefCell;
 
 /// The digest the fake release publishes beside its tarball. The loop reads
@@ -26,6 +26,8 @@ struct FakeState {
     create_outcomes: Vec<CreateOutcome>,
     /// The label set each create call was given, in order.
     create_labels: Vec<Vec<String>>,
+    /// The creation config of each create call, in order.
+    create_configs: Vec<Option<SpriteConfig>>,
     /// When set, `provision::ensure`'s first step fails with this message.
     provision_fails: bool,
     /// Probe stdout to switch to after a start (simulating the launcher
@@ -141,10 +143,12 @@ impl Substrate for Fake {
         &self,
         name: &str,
         labels: &[String],
+        config: Option<&SpriteConfig>,
     ) -> Result<CreateOutcome, SubstrateError> {
         self.record(format!("create_sprite:{name}"));
         let mut state = self.state.borrow_mut();
         state.create_labels.push(labels.to_vec());
+        state.create_configs.push(config.cloned());
         let outcome = if state.create_outcomes.is_empty() {
             CreateOutcome::Created(SpriteMeta {
                 name: name.to_string(),
@@ -1040,6 +1044,35 @@ fn a_label_refusal_retries_with_the_portable_labels_alone() {
             .all(|l| !l.contains('=') && !l.contains('/')),
         "{:?}",
         labels[1]
+    );
+}
+
+/// A creation config is sent only to a platform that has shown it is the
+/// generation that takes one. The first create is the request Sprites 1 has
+/// always accepted, with no `config` in it; the retry a label refusal
+/// selects carries the owner's idle timeout and memory.
+#[test]
+fn a_creation_config_rides_only_on_the_retry_a_refusal_selected() {
+    let accepted_first_time = Fake::new(FakeState {
+        sprite: None,
+        probe_script: vec![stopped_probe()],
+        probe_after_start: Some(started_probe()),
+        ..Default::default()
+    });
+    run(&accepted_first_time).unwrap();
+    assert_eq!(accepted_first_time.state.borrow().create_configs, [None]);
+
+    let refused_once = Fake::new(FakeState {
+        sprite: None,
+        create_outcomes: vec![CreateOutcome::LabelsRejected],
+        probe_script: vec![stopped_probe()],
+        probe_after_start: Some(started_probe()),
+        ..Default::default()
+    });
+    run(&refused_once).unwrap();
+    assert_eq!(
+        refused_once.state.borrow().create_configs,
+        [None, Some(config().sprite_config())]
     );
 }
 

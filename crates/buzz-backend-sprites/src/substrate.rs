@@ -64,6 +64,22 @@ pub enum CreateOutcome {
     LabelsRejected,
 }
 
+/// Resources and idle policy asked for when a sprite is created.
+///
+/// Only a Sprites 2 org's create call is known to take these (measured
+/// 2026-12-05: the values came back in the created sprite's `config` and the
+/// VM had the memory asked for). Sprites 1 documents no such field, so the
+/// deploy loop sends this only once the platform has shown which generation
+/// it is — see `reconcile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpriteConfig {
+    /// How long the sprite keeps running with no exec, connection or
+    /// keep-awake lease before the platform stops it.
+    pub idle_timeout: Duration,
+    /// Memory in GiB.
+    pub memory_gb: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UrlAuth {
     Sprite,
@@ -102,6 +118,7 @@ pub trait Substrate {
         &self,
         name: &str,
         labels: &[String],
+        config: Option<&SpriteConfig>,
     ) -> Result<CreateOutcome, SubstrateError>;
 
     /// Re-assert URL privacy during provision (never on a live agent).

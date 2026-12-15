@@ -919,7 +919,7 @@ mod tests {
             let client = SpritesClient::connect(&cfg).expect("no ambient credential");
             let name = format!("buzz-launch-{}", std::process::id());
             let labels = vec!["buzz.block.xyz.managed-by.buzz-backend-sprites".to_string()];
-            client.create_sprite(&name, &labels).await.unwrap();
+            client.create_sprite(&name, &labels, None).await.unwrap();
 
             let step = |argv: Vec<String>, stdin: Option<Vec<u8>>| {
                 let client = &client;

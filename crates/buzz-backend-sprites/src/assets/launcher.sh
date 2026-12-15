@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# buzz-backend-sprites launcher — runs inside the sprite as the pane process
-# of a detachable session. argv: <agent-pubkey-hex> <generation>.
+# buzz-backend-sprites launcher — started inside the sprite as the pane
+# process of a detachable session. argv: <agent-pubkey-hex> <generation>.
 #
-# Responsibilities, in order: single-instance election (flock), secret intake
+# Responsibilities, in order: single-instance election (flock), leaving the
+# session where the platform would reap it (Sprites 2), secret intake
 # (source + shred the tmpfs env file), breadcrumbs for the probe, the
 # keep-awake hold, and finally `exec` into the harness
-# so every substrate signal lands on the harness itself (spec L1 item 3).
+# so every signal sent to the recorded PID lands on the harness itself
+# (spec L1 item 3).
 #
 # The sha256 of this file participates in the provision fingerprint — edit it
 # and every sprite reprovisions on its next deploy.
@@ -24,11 +26,49 @@ ENVF="/dev/shm/buzz-agent.${GEN}.env"
 # can never defeat a real contender, and a real loser exits promptly. The
 # loser shreds only its OWN attempt's env file (spec: clean up the losing
 # attempt's residue, never the winner's).
-exec 9>"$BUZZ/agent.lock"
-if ! flock -w 5 9; then
-    rm -f -- "$ENVF"
-    exit 3
+#
+# Leaving the session. A Sprites 2 sprite reaps a session: about 30 seconds
+# after the connection that opened it closes, the platform SIGKILLs the
+# session's whole process group. Measured 2026-12-05: no trappable signal
+# comes first; `detachable=true` and `max_run_after_disconnect` change
+# nothing; a keep-awake lease changes nothing; the sprite itself stays up;
+# and a process in a session of its own is left alone. The provider hangs up
+# as soon as the session exists, so a harness that stayed the pane process
+# would live half a minute. On that generation the launcher therefore runs
+# itself again in a session of its own (setsid), and that run becomes the
+# harness.
+#
+# Which generation this is: the one whose guest CLI answers a keep-awake
+# `status` — the same recognisable reading keepawake.sh and the probe go by.
+# A Sprites 1 sprite does not answer it and stays the pane process, exactly
+# as before.
+#
+# The election comes first, so a loser still exits 3 to the exec that ran it.
+# fd 9 carries the lock across: the pane process leads its process group, so
+# setsid forks, the pane exits 0, and the child holds the same open file
+# description. The child must not open the lock file again — that would be a
+# second description, contending with the one it inherited.
+#
+# The session's terminal goes away with the pane, so the harness's output
+# goes to a file instead: this run's in harness.log, the one before it in
+# harness.log.1, and the loop further down keeps it bounded.
+HARNESS_LOG="$BUZZ/harness.log"
+reaps_sessions() {
+    PATH="$PATH:/.sprite/bin" timeout 10 sprite-env keep-awake status 2>/dev/null |
+        grep -q '"keep_awake_until_ms"'
+}
+if [ -z "${BUZZ_LAUNCHER_OWN_SESSION:-}" ]; then
+    exec 9>"$BUZZ/agent.lock"
+    if ! flock -w 5 9; then
+        rm -f -- "$ENVF"
+        exit 3
+    fi
+    if reaps_sessions; then
+        [ ! -f "$HARNESS_LOG" ] || mv -f -- "$HARNESS_LOG" "$HARNESS_LOG.1"
+        BUZZ_LAUNCHER_OWN_SESSION=1 exec setsid bash "$0" "$@" </dev/null >>"$HARNESS_LOG" 2>&1
+    fi
 fi
+unset BUZZ_LAUNCHER_OWN_SESSION
 
 # Secret intake: the provider streamed the three merged env tiers into a
 # 0600 tmpfs file named for this attempt. Source it, then remove it — the
@@ -139,9 +179,19 @@ timeout 20 nice -n 19 "$BUZZ/bin/buzz-workspace" sweep --before-start >>"$BUZZ/w
     sweep() {
         nice -n 19 "$BUZZ/bin/buzz-workspace" sweep --if-due >>"$BUZZ/workspace-sweep.log" 2>&1 || true
     }
+    # Where the harness logs to a file (see "Leaving the session"), nothing
+    # else bounds it: past 32 MiB, keep the last 4. The harness holds the
+    # file open for append, so rewriting it in place loses nothing later.
+    trim_harness_log() {
+        [ -f "$HARNESS_LOG" ] && [ "$(wc -c <"$HARNESS_LOG")" -gt $((32 * 1024 * 1024)) ] || return 0
+        tail -c $((4 * 1024 * 1024)) "$HARNESS_LOG" >"$HARNESS_LOG.tmp" &&
+            cat "$HARNESS_LOG.tmp" >"$HARNESS_LOG"
+        rm -f -- "$HARNESS_LOG.tmp"
+    }
     sweep
     while sleep 60; do
         [ "$(cat /proc/$SELF/comm 2>/dev/null)" = "buzz-acp" ] || exit 0
+        trim_harness_log || true
         sweep
     done
 ) &

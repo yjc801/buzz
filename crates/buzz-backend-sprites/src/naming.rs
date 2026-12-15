@@ -5,10 +5,21 @@
 //! itself from `private_key_nsec` — never from a caller-supplied pubkey.
 //!
 //! Sprites have no key/value label maps — labels are a flat list of strings —
-//! so this binding writes `key=value` strings and parses them back at the
-//! first `=`. Sprite labels also have no Kubernetes-style 63-char value cap
-//! (verified live), so the full 64-hex pubkey is carried directly; there is no
-//! truncated selector and therefore no truncation-collision hazard to fence.
+//! and the two platform generations do not accept the same strings, so this
+//! binding has two spellings of the same facts:
+//!
+//! - **Portable** (`key.value`): lowercase letters, digits, `.` and `-` only.
+//!   Sprites 2 rejects a label containing `=` or `/` (400 "has invalid
+//!   format") and one over 128 bytes (both measured 2026-12-05); the longest
+//!   of these, the pubkey's, is 92. Every sprite this provider creates
+//!   carries these.
+//! - **Legacy** (`key=value` under `buzz.block.xyz/`): what every sprite
+//!   created before the portable spelling carries, and what a Sprites 1 org's
+//!   connector policy and an older provider binary match on. A new sprite gets
+//!   them too wherever the platform accepts them (see `reconcile`).
+//!
+//! Reads accept either spelling. Nothing is truncated in either, so there is
+//! no truncation-collision hazard to fence.
 
 use nostr::nips::nip19::FromBech32;
 
@@ -18,20 +29,25 @@ use nostr::nips::nip19::FromBech32;
 pub const MANAGED_BY: &str = "buzz-backend-sprites";
 
 /// Label key carrying [`MANAGED_BY`].
-pub const LABEL_MANAGED_BY: &str = "buzz.block.xyz/managed-by";
+pub const LABEL_MANAGED_BY: &str = "buzz.block.xyz.managed-by";
 
 /// Label key carrying [`BINDING_VERSION`] — the marker's schema half.
-pub const LABEL_BINDING_VERSION: &str = "buzz.block.xyz/binding-version";
+pub const LABEL_BINDING_VERSION: &str = "buzz.block.xyz.binding-version";
 
 /// Schema version of the sprite layout this provider writes. Bumped when the
 /// in-VM layout or label contract changes in a way an older provider would
 /// mis-handle.
 pub const BINDING_VERSION: &str = "1";
 
-/// Label key: the full 64-hex pubkey. Load-bearing — per §Deploy State
-/// Machine step 1 this exact value MUST equal the derived pubkey before the
+/// Label key carrying the full 64-hex pubkey. Load-bearing — per §Deploy
+/// State Machine step 1 this MUST equal the derived pubkey before the
 /// provider no-ops against a sprite, provisions it, or returns its name.
-pub const LABEL_AGENT_PUBKEY_FULL: &str = "buzz.block.xyz/agent-pubkey-full";
+pub const LABEL_AGENT_PUBKEY: &str = "buzz.block.xyz.agent-pubkey";
+
+/// The legacy spelling of the same three facts (`key=value`).
+const LEGACY_LABEL_MANAGED_BY: &str = "buzz.block.xyz/managed-by";
+const LEGACY_LABEL_BINDING_VERSION: &str = "buzz.block.xyz/binding-version";
+const LEGACY_LABEL_AGENT_PUBKEY_FULL: &str = "buzz.block.xyz/agent-pubkey-full";
 
 /// An agent identity the provider derived itself, plus every name it implies.
 ///
@@ -71,36 +87,43 @@ impl AgentIdentity {
     }
 
     /// The label set stamped on the sprite at create — identity plus the
-    /// management marker. Identity never changes, which is why these live as
-    /// control-plane labels while the provision fingerprint lives in-VM
-    /// (checkpoint restore rolls artifacts and record together).
+    /// management marker, in the portable spelling. Identity never changes,
+    /// which is why these live as control-plane labels while the provision
+    /// fingerprint lives in-VM (checkpoint restore rolls artifacts and record
+    /// together).
     pub fn labels(&self) -> Vec<String> {
         vec![
-            format!("{LABEL_MANAGED_BY}={MANAGED_BY}"),
-            format!("{LABEL_BINDING_VERSION}={BINDING_VERSION}"),
-            format!("{LABEL_AGENT_PUBKEY_FULL}={}", self.pubkey_hex),
+            format!("{LABEL_MANAGED_BY}.{MANAGED_BY}"),
+            format!("{LABEL_BINDING_VERSION}.{BINDING_VERSION}"),
+            format!("{LABEL_AGENT_PUBKEY}.{}", self.pubkey_hex),
+        ]
+    }
+
+    /// The same facts in the legacy spelling. Stamped beside [`Self::labels`]
+    /// where the platform accepts them, because a connector policy requires
+    /// every label it lists and so can name only one spelling: a Sprites 1
+    /// org's policy, and its older sprites, have this one.
+    pub fn legacy_labels(&self) -> Vec<String> {
+        vec![
+            format!("{LEGACY_LABEL_MANAGED_BY}={MANAGED_BY}"),
+            format!("{LEGACY_LABEL_BINDING_VERSION}={BINDING_VERSION}"),
+            format!("{LEGACY_LABEL_AGENT_PUBKEY_FULL}={}", self.pubkey_hex),
         ]
     }
 
     /// Authenticate a sprite's labels against this identity (§Deploy State
     /// Machine step 1 + the auto-repair fence). `true` only when the sprite
-    /// carries BOTH our management marker and the exact full-pubkey label.
-    /// Identity evidence without ownership evidence — or vice versa — fails
-    /// closed to the operator.
+    /// carries BOTH our management marker and the exact full pubkey, each in
+    /// either spelling. Identity evidence without ownership evidence — or
+    /// vice versa — fails closed to the operator.
     pub fn verify_labels(&self, labels: &[String]) -> bool {
-        let marker = format!("{LABEL_MANAGED_BY}={MANAGED_BY}");
-        let pubkey = format!("{LABEL_AGENT_PUBKEY_FULL}={}", self.pubkey_hex);
-        labels.iter().any(|l| l == &marker) && labels.iter().any(|l| l == &pubkey)
+        let has = |label: &String| labels.iter().any(|l| l == label);
+        let portable = self.labels();
+        let legacy = self.legacy_labels();
+        let marker = has(&portable[0]) || has(&legacy[0]);
+        let pubkey = has(&portable[2]) || has(&legacy[2]);
+        marker && pubkey
     }
-}
-
-/// Look up a `key=value` label's value in a sprite's label list. Split at the
-/// FIRST `=` only — values may themselves contain `=`.
-pub fn label_value<'a>(labels: &'a [String], key: &str) -> Option<&'a str> {
-    labels.iter().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        (k == key).then_some(v)
-    })
 }
 
 /// A fresh generation token: 8 lowercase hex chars from the OS RNG.
@@ -171,44 +194,73 @@ mod tests {
         assert!(!id.sprite_name().starts_with('-') && !id.sprite_name().ends_with('-'));
     }
 
-    /// The full 96-char pubkey label round-trips through the Sprites API
-    /// (verified live 2026-08-06); this pins the local half of that contract.
+    /// The portable spelling is what a Sprites 2 org accepts: no `=` or `/`
+    /// (rejected there with 400 "has invalid format"), and nothing over the
+    /// 128 bytes it allows a label (both measured 2026-12-05).
     #[test]
-    fn labels_carry_marker_version_and_full_pubkey() {
+    fn portable_labels_use_only_characters_both_generations_accept() {
         let id = identity();
         let labels = id.labels();
-        assert!(labels.contains(&format!("{LABEL_MANAGED_BY}={MANAGED_BY}")));
-        assert!(labels.contains(&format!("{LABEL_BINDING_VERSION}={BINDING_VERSION}")));
         assert_eq!(
-            label_value(&labels, LABEL_AGENT_PUBKEY_FULL),
-            Some(id.pubkey_hex())
+            labels,
+            [
+                "buzz.block.xyz.managed-by.buzz-backend-sprites".to_string(),
+                "buzz.block.xyz.binding-version.1".to_string(),
+                format!("buzz.block.xyz.agent-pubkey.{}", id.pubkey_hex()),
+            ]
+        );
+        for label in &labels {
+            assert!(label.len() <= 128, "{label} is {} bytes", label.len());
+            assert!(
+                label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-'),
+                "{label} has a character Sprites 2 is not known to accept"
+            );
+        }
+    }
+
+    /// The legacy spelling is byte-for-byte what earlier providers wrote:
+    /// existing sprites, and a Sprites 1 connector policy, match on it.
+    #[test]
+    fn legacy_labels_are_the_spelling_existing_sprites_carry() {
+        let id = identity();
+        assert_eq!(
+            id.legacy_labels(),
+            [
+                "buzz.block.xyz/managed-by=buzz-backend-sprites".to_string(),
+                "buzz.block.xyz/binding-version=1".to_string(),
+                format!("buzz.block.xyz/agent-pubkey-full={}", id.pubkey_hex()),
+            ]
         );
     }
 
     /// Ownership evidence and identity evidence are BOTH required — an object
     /// carrying only one is foreign and must fail closed (§auto-repair fence).
+    /// Either spelling is evidence: a sprite created before the portable one
+    /// carries only the legacy labels, a Sprites 2 sprite only the portable.
     #[test]
-    fn verification_requires_marker_and_exact_pubkey() {
+    fn verification_requires_marker_and_exact_pubkey_in_either_spelling() {
         let id = identity();
-        assert!(id.verify_labels(&id.labels()));
+        let both = [id.labels(), id.legacy_labels()].concat();
+        for ours in [id.labels(), id.legacy_labels(), both] {
+            assert!(id.verify_labels(&ours), "{ours:?}");
+        }
 
         // Marker without identity: a different agent's sprite.
         let other = identity();
         assert!(!id.verify_labels(&other.labels()));
+        assert!(!id.verify_labels(&other.legacy_labels()));
 
         // Identity without marker: a look-alike nothing we own.
-        let unmarked = vec![format!("{LABEL_AGENT_PUBKEY_FULL}={}", id.pubkey_hex())];
-        assert!(!id.verify_labels(&unmarked));
+        assert!(!id.verify_labels(&id.labels()[2..]));
+        assert!(!id.verify_labels(&id.legacy_labels()[2..]));
+
+        // One spelling's marker with the other spelling's pubkey is still
+        // both facts.
+        assert!(id.verify_labels(&[id.labels()[0].clone(), id.legacy_labels()[2].clone()]));
 
         // Neither.
         assert!(!id.verify_labels(&["user-label".to_string()]));
-    }
-
-    #[test]
-    fn label_value_splits_at_the_first_equals_only() {
-        let labels = vec!["k=a=b".to_string(), "plain".to_string()];
-        assert_eq!(label_value(&labels, "k"), Some("a=b"));
-        assert_eq!(label_value(&labels, "plain"), None);
-        assert_eq!(label_value(&labels, "missing"), None);
     }
 }

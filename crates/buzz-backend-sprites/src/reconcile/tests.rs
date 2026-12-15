@@ -24,6 +24,8 @@ struct FakeState {
     elapsed: Duration,
     calls: Vec<String>,
     create_outcomes: Vec<CreateOutcome>,
+    /// The label set each create call was given, in order.
+    create_labels: Vec<Vec<String>>,
     /// When set, `provision::ensure`'s first step fails with this message.
     provision_fails: bool,
     /// Probe stdout to switch to after a start (simulating the launcher
@@ -142,6 +144,7 @@ impl Substrate for Fake {
     ) -> Result<CreateOutcome, SubstrateError> {
         self.record(format!("create_sprite:{name}"));
         let mut state = self.state.borrow_mut();
+        state.create_labels.push(labels.to_vec());
         let outcome = if state.create_outcomes.is_empty() {
             CreateOutcome::Created(SpriteMeta {
                 name: name.to_string(),
@@ -660,6 +663,12 @@ fn an_unverified_sprite_is_a_hard_error_with_zero_mutation() {
             "buzz.block.xyz/agent-pubkey-full={}",
             "f".repeat(64)
         )],
+        vec!["buzz.block.xyz.managed-by.buzz-backend-sprites".to_string()],
+        // Our marker beside another agent's pubkey.
+        vec![
+            identity().labels()[0].clone(),
+            format!("buzz.block.xyz.agent-pubkey.{}", "f".repeat(64)),
+        ],
     ] {
         let fake = Fake::new(FakeState {
             sprite: Some(SpriteMeta {
@@ -968,6 +977,85 @@ fn creation_rate_limit_waits_then_creates() {
         "the rate-limited attempt should not have counted"
     );
     assert!(fake.state.borrow().elapsed >= Duration::from_secs(3));
+}
+
+/// A sprite created before the portable spelling carries only the legacy
+/// labels. It is still ours: the live row answers it as a strict no-op.
+#[test]
+fn a_sprite_with_only_the_legacy_labels_is_still_ours() {
+    let fake = Fake::new(FakeState {
+        sprite: Some(SpriteMeta {
+            labels: identity().legacy_labels(),
+            ..ours()
+        }),
+        probe_script: vec![started_probe()],
+        recorded_intent: Some("anything".into()),
+        ..Default::default()
+    });
+    assert_eq!(run(&fake).unwrap(), identity().sprite_name());
+    assert!(
+        fake.mutating_calls().is_empty(),
+        "{:?}",
+        fake.mutating_calls()
+    );
+}
+
+/// A new sprite gets both spellings where the platform takes them: a
+/// Sprites 1 org's connector policy and an older provider binary match on
+/// the legacy one.
+#[test]
+fn a_new_sprite_is_stamped_with_both_label_spellings() {
+    let fake = Fake::new(FakeState {
+        sprite: None,
+        probe_script: vec![stopped_probe()],
+        probe_after_start: Some(started_probe()),
+        ..Default::default()
+    });
+    assert_eq!(run(&fake).unwrap(), identity().sprite_name());
+    assert_eq!(
+        fake.state.borrow().create_labels,
+        [[identity().labels(), identity().legacy_labels()].concat()]
+    );
+}
+
+/// A Sprites 2 org refuses the legacy spelling and creates nothing. The
+/// create is repeated once with the portable labels alone, and the refusal
+/// does not consume the call's one create attempt.
+#[test]
+fn a_label_refusal_retries_with_the_portable_labels_alone() {
+    let fake = Fake::new(FakeState {
+        sprite: None,
+        create_outcomes: vec![CreateOutcome::LabelsRejected],
+        probe_script: vec![stopped_probe()],
+        probe_after_start: Some(started_probe()),
+        ..Default::default()
+    });
+    assert_eq!(run(&fake).unwrap(), identity().sprite_name());
+    let labels = fake.state.borrow().create_labels.clone();
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert_eq!(labels[1], identity().labels());
+    assert!(
+        labels[1]
+            .iter()
+            .all(|l| !l.contains('=') && !l.contains('/')),
+        "{:?}",
+        labels[1]
+    );
+}
+
+/// If the portable labels are refused too, there is nothing left to try:
+/// the deploy reports it instead of creating in a loop.
+#[test]
+fn a_second_label_refusal_is_reported_not_retried() {
+    let fake = Fake::new(FakeState {
+        sprite: None,
+        create_outcomes: vec![CreateOutcome::LabelsRejected, CreateOutcome::LabelsRejected],
+        ..Default::default()
+    });
+    let err = run(&fake).unwrap_err();
+    assert!(err.contains("refused this provider's labels"), "{err}");
+    assert_eq!(fake.state.borrow().create_labels.len(), 2);
+    assert!(fake.state.borrow().elapsed < DEADLINE);
 }
 
 /// The concurrent-sprite cap needs a person, so it fails fast with the

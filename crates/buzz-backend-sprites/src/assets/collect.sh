@@ -18,11 +18,19 @@
 # Collection is opt-in and fails closed: nothing is sent unless
 # BUZZ_COLLECT_CONNECTION names exactly one such connection AND its access
 # policy confines it to this provider's sprites — no allow_all, no
-# name_prefix, and sprite_labels carrying the managed-by label. One
+# name_prefix, and sprite_labels carrying the managed-by label (in either
+# spelling; a policy requires every label it lists, so it names one). One
 # connection serves the whole fleet by design: every agent's sprite can
 # reach every agent's prefix, so the label is what keeps the bucket's
 # plaintext transcripts away from the org's other sprites, not from the
 # fleet's own agents.
+#
+# Where the list of connections is read depends on the platform generation:
+# the public API host on a Sprites 1 sprite, the in-sprite host on a Sprites 2
+# sprite, which answers 404 at the first. The Sprites 2 list has only been
+# seen with no connection in it, so what one of its entries looks like is
+# taken from Sprites 1 and held to the same rule: a connection that does not
+# show a confining policy, or names no gateway address, gets nothing sent.
 #
 # Failure discipline: a file counts as collected only after its PUT
 # succeeded, recorded by appending to an on-disk state file. A failed upload
@@ -116,24 +124,43 @@ else
 fi
 
 [ -n "${BUZZ_COLLECT_CONNECTION:-}" ] || { say_once "BUZZ_COLLECT_CONNECTION unset; nothing collected"; exit 0; }
-GW=$(curl -sf --max-time 20 https://api.sprites.dev/v1/gateway/list | python3 -c '
+# The connections this sprite may use: the gateway's list. A Sprites 1 sprite
+# reads it from the public API host. A Sprites 2 sprite gets 404 there and
+# reads it from the platform's in-sprite host, where the list has the same
+# `connections` member.
+connections() {
+    curl -sf --max-time 20 https://api.sprites.dev/v1/gateway/list ||
+        curl -sf --max-time 20 http://sprite.internal/v1/gateway/list
+}
+GW=$(connections | python3 -c '
 import json, os, sys
 want = os.environ["BUZZ_COLLECT_CONNECTION"]
+MANAGED_BY = ("buzz.block.xyz/managed-by=buzz-backend-sprites",
+              "buzz.block.xyz.managed-by.buzz-backend-sprites")
 cs = [c for c in json.load(sys.stdin).get("connections", [])
       if c.get("provider") == "s3_object_store" and c.get("display_name") == want]
 if len(cs) != 1:
     sys.exit(3 if cs else 2)
-policy = cs[0].get("access_policy") or {}
-if (policy.get("allow_all") or policy.get("name_prefix")
-        or "buzz.block.xyz/managed-by=buzz-backend-sprites" not in (policy.get("sprite_labels") or [])):
+policy = cs[0].get("access_policy")
+if not isinstance(policy, dict):
+    sys.exit(5)
+labels = policy.get("sprite_labels") or []
+if policy.get("allow_all") or policy.get("name_prefix") or not any(m in labels for m in MANAGED_BY):
     sys.exit(4)
-print(cs[0]["gateway_base_url"].rstrip("/"))
+# The gateway is reached over TLS, or at the in-sprite host the list itself
+# may have come from. Nothing else is an address to send transcripts to.
+base = cs[0].get("gateway_base_url")
+if not isinstance(base, str) or not base.startswith(("https://", "http://sprite.internal/")):
+    sys.exit(6)
+print(base.rstrip("/"))
 ')
 case $? in
     0) ;;
     2) say_once "no s3_object_store connection named $BUZZ_COLLECT_CONNECTION; nothing collected"; exit 1 ;;
     3) say_once "several s3_object_store connections named $BUZZ_COLLECT_CONNECTION; nothing collected"; exit 1 ;;
-    4) say_once "connection $BUZZ_COLLECT_CONNECTION is not confined to sprite_labels [buzz.block.xyz/managed-by=buzz-backend-sprites]; nothing collected"; exit 1 ;;
+    4) say_once "connection $BUZZ_COLLECT_CONNECTION is not confined to sprite_labels [buzz.block.xyz/managed-by=buzz-backend-sprites or buzz.block.xyz.managed-by.buzz-backend-sprites]; nothing collected"; exit 1 ;;
+    5) say_once "connection $BUZZ_COLLECT_CONNECTION does not show its access policy, so it cannot be confirmed confined; nothing collected"; exit 1 ;;
+    6) say_once "connection $BUZZ_COLLECT_CONNECTION names no gateway address over TLS or inside the sprite; nothing collected"; exit 1 ;;
     *) say "gateway discovery failed; retrying next pass"; exit 1 ;;
 esac
 

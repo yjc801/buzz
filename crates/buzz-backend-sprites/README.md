@@ -257,13 +257,28 @@ self-evolution:
 | `meta.json` | display name, runtime, model, owner |
 
 It reaches the bucket through the Sprites API gateway's `s3_object_store`
-connection (`/v1/gateway/list`), which injects the credential server-side — no
+connection, which injects the credential server-side — no
 key is ever on the sprite. Collection is opt-in and fails closed: nothing is
 sent unless the agent's environment sets `BUZZ_COLLECT_CONNECTION` to the
 display name of exactly one such connection, and that connection's access
 policy confines it to this provider's sprites — `allow_all` off, no
-`name_prefix`, and `sprite_labels` containing
-`buzz.block.xyz/managed-by=buzz-backend-sprites`. One connection serves the
+`name_prefix`, and `sprite_labels` containing the managed-by label:
+`buzz.block.xyz/managed-by=buzz-backend-sprites`, or on a Sprites 2 org, which
+rejects that spelling, `buzz.block.xyz.managed-by.buzz-backend-sprites`. A
+policy requires every label it lists, so it names one of the two.
+
+Where the collector reads the list of connections depends on the platform
+generation. A Sprites 1 sprite asks the public API host
+(`https://api.sprites.dev/v1/gateway/list`). A Sprites 2 sprite gets 404
+there, so the collector asks the in-sprite host instead
+(`http://sprite.internal/v1/gateway/list`), which answers the same
+`connections` list (measured). **What a connection looks like in that list has
+not been seen**: the org it was read in had none. The collector expects the
+Sprites 1 entry — `display_name`, `access_policy`, `gateway_base_url` — and
+fails closed on anything else: a connection whose access policy the list does
+not show is treated as unconfined, a gateway address that is neither `https://`
+nor at `http://sprite.internal/` is not one it will send to, and in either case
+nothing is sent and the collector's log says which. One connection serves the
 whole fleet: the bucket holds every agent's plaintext transcripts (channel
 content and tool output) and the gateway accepts any key, so every agent's
 sprite can read and overwrite every agent's prefix. The label keeps the org's

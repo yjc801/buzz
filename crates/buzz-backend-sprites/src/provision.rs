@@ -1010,17 +1010,15 @@ mod tests {
             assert!(started.started(), "never started: {started:?}");
             assert_eq!(started.gen, gen);
 
-            // Env file was shredded before exec; the heartbeat task holds.
+            // Env file was shredded before exec; the keep-awake hold is in
+            // place. Read through the probe, which knows the hold of either
+            // platform generation (a task, or the sprite's lease).
             let r = step(sh(&format!("test -e {envf} && echo present || echo gone")), None).await;
             assert_eq!(r.stdout.trim(), "gone", "env file survived the launcher");
-            let r = step(
-                sh("curl -s --unix-socket /.sprite/api.sock http://sprite/v1/tasks"),
-                None,
-            )
-            .await;
+            let r = step(crate::launcher::probe_argv(), None).await;
             assert!(
-                r.stdout.contains("buzz-agent"),
-                "no heartbeat task: {}",
+                r.stdout.contains(r#""lease":"held""#),
+                "no keep-awake hold: {}",
                 r.stdout
             );
 
@@ -1045,27 +1043,22 @@ mod tests {
 
             // Intentional stop: TERM the harness pid directly (the sanctioned
             // in-VM path the session-kill endpoint also takes). The stub
-            // exits 0; the heartbeat must notice and delete the task.
+            // exits 0; the keeper must notice and give the hold up.
             let r = step(sh("kill -TERM $(cat /home/sprite/.buzz/agent.pid)"), None).await;
             assert_eq!(r.exit_code, 0, "{}", r.stderr);
-            let mut task_gone = false;
+            let mut hold_gone = false;
             let mut stopped = false;
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let probe = step(crate::launcher::probe_argv(), None).await;
                 stopped = ProbeReport::parse(&probe.stdout).is_some_and(|p| p.stopped());
-                let tasks = step(
-                    sh("curl -s --unix-socket /.sprite/api.sock http://sprite/v1/tasks"),
-                    None,
-                )
-                .await;
-                task_gone = !tasks.stdout.contains("buzz-agent");
-                if stopped && task_gone {
+                hold_gone = probe.stdout.contains(r#""lease":"missing""#);
+                if stopped && hold_gone {
                     break;
                 }
             }
             assert!(stopped, "probe still reports the harness after TERM");
-            assert!(task_gone, "heartbeat task survived the harness exit");
+            assert!(hold_gone, "the keep-awake hold survived the harness exit");
 
             client.delete_sprite(&name).await.unwrap();
             eprintln!("live_launcher_lifecycle: PASS ({name} created and destroyed)");

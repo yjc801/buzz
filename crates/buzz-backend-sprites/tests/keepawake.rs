@@ -1,10 +1,12 @@
-//! Keep-awake loop contract (`src/assets/keepawake.sh`).
+//! Keep-awake hold contract (`src/assets/keepawake.sh`, and the probe's
+//! reading of the hold in `src/assets/probe.sh`).
 //!
-//! The scenario lives in `tests/keepawake.test.sh`: the production script
+//! The scenario lives in `tests/keepawake.test.sh`: the production scripts
 //! under a private `HOME`, a real process named `buzz-acp` standing in for
-//! the harness, and a stub `curl` standing in for the sprite's Tasks API.
-//! Linux only — the script reads `/proc` and uses `setsid`, `flock`, and
-//! `/dev/shm`, which is also the only place it ever runs.
+//! the harness, a stub `curl` standing in for a Sprites 1 sprite's Tasks API
+//! and a stub `sprite-env` standing in for a Sprites 2 sprite's guest CLI.
+//! Linux only — the scripts read `/proc` and use `setsid`, `flock`, and
+//! `/dev/shm`, which is also the only place they ever run.
 #![cfg(target_os = "linux")]
 
 use std::path::Path;

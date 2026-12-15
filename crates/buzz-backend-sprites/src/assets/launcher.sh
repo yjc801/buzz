@@ -3,8 +3,8 @@
 # of a detachable session. argv: <agent-pubkey-hex> <generation>.
 #
 # Responsibilities, in order: single-instance election (flock), secret intake
-# (source + shred the tmpfs env file), breadcrumbs for the probe, the task
-# heartbeat that holds the sprite awake, and finally `exec` into the harness
+# (source + shred the tmpfs env file), breadcrumbs for the probe, the
+# keep-awake hold, and finally `exec` into the harness
 # so every substrate signal lands on the harness itself (spec L1 item 3).
 #
 # The sha256 of this file participates in the provision fingerprint — edit it
@@ -67,41 +67,28 @@ SELF=$$
 echo "$SELF" >"$BUZZ/agent.pid"
 printf '%s' "$GEN" >"$BUZZ/agent.gen"
 
-# The task heartbeat is load-bearing: an agent's outbound relay websocket is
+# The keep-awake hold is load-bearing: an agent's outbound relay websocket is
 # invisible to sprite idle detection, so this hold is what keeps the VM (and
-# the agent) running. 5m expiry refreshed every 60s; if the harness dies
-# without cleanup the task self-expires and the sprite pauses — the crash
-# story costs at most five minutes of compute.
+# the agent) running. It expires five minutes after its last renewal; if the
+# harness dies without cleanup the hold lapses on its own and the sprite
+# stops — the crash story costs at most five minutes of compute.
 #
-# The task is scoped to THIS generation: a predecessor's heartbeat child can
-# sleep through its harness's exit and wake after a successor has started,
-# and with a shared name its EXIT trap would delete the successor's hold —
-# up to ~30s of quiet idle before the successor's first 60s refresh. Own
-# generation, own task: cleanup can only ever remove this attempt's hold,
-# and an orphaned task self-expires in one lease period.
-TASK_URL="http://sprite/v1/tasks/buzz-agent-${GEN}"
-hb() {
-    curl -sf --unix-socket /.sprite/api.sock \
-        -H 'Content-Type: application/json' "$@" >/dev/null
-}
-
-# The FIRST hold is mandatory, not best-effort: idle detection can pause a
+# What the hold is depends on the platform generation — a generation-named
+# task on Sprites 1, the sprite's keep-awake lease on Sprites 2 — and
+# keepawake.sh is the one place that knows both. The breadcrumbs above come
+# first: the generation recorded there is what scopes the hold, and what
+# stops a predecessor's late-waking loop from releasing this attempt's.
+#
+# The FIRST hold is mandatory, not best-effort: idle detection can stop a
 # quiet sprite in ~30s, while the refresh loop below wakes only every 60s.
-# A transient failure papered over here becomes a sprite that hibernates
-# with a "running" agent inside — and a paused retry loop that can never
-# save it. Bounded retries, then fail the start loudly: the flock releases
-# on exit, the probe reads stopped, and the deploy reports startup failure
-# instead of success.
-held=""
-for _ in 1 2 3 4 5; do
-    if hb -X PUT "$TASK_URL" -d '{"expire":"5m"}'; then
-        held=1
-        break
-    fi
-    sleep 2
-done
-if [ -z "$held" ]; then
-    echo "launcher: could not take the keep-awake task lease" >&2
+# On Sprites 2 a stopped sprite's processes are killed, not frozen, and the
+# session that started this launcher stops counting as activity once the
+# provider hangs up. A transient failure papered over here becomes a sprite
+# that stops with a "running" agent inside. `--hold` retries briefly, then
+# this fails the start loudly: the flock releases on exit, the probe reads
+# stopped, and the deploy reports startup failure instead of success.
+if ! "$BUZZ/keepawake.sh" --hold 9>&-; then
+    echo "launcher: could not take the keep-awake hold" >&2
     exit 4
 fi
 # The refresh loop lives in keepawake.sh, started in its own session rather

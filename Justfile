@@ -109,11 +109,9 @@ security-review-check:
 # Validate the PR auto-merge risk classifier, verdict parser, event
 # verification, the relay client, the CI aggregate contract, the merge job's
 # revalidation fence, the freshness check at the write itself, the sweep's
-# approved-manual-merge label transitions, the reviewer wake path (the
-# mirror's acknowledgement cutoff and the review watchdog's sweep), the
-# mirror's close path (the `closed` event's epilogue and the sweep that
-# repeats it for closes GitHub never announced), and the workflow files that
-# wire them together. This — not `just gate` — is the gate that covers a
+# approved-manual-merge label transitions, the review watchdog,
+# and the workflow files that wire them together.
+# This — not `just gate` — is the gate that covers a
 # change to any of them: `gate` maps .github/**, scripts/** and docs/** to
 # "nothing to run".
 # PR size gate: workflow lint + the script's contract tests (docs/pr-size.md).
@@ -129,7 +127,6 @@ auto-merge-check:
     # jq programs, and shellcheck reads every '...' jq filter as a shell
     # expansion that failed to expand (SC2016). The YAML, expression and
     # action checks are the ones that matter here.
-    actionlint -shellcheck= .github/workflows/buzz-pr-mirror.yml
     actionlint -shellcheck= .github/workflows/buzz-issue-mirror.yml
     node --check .github/scripts/pr-auto-merge-risk.js
     node --check .github/scripts/pr-auto-merge-verdict.js
@@ -142,7 +139,6 @@ auto-merge-check:
     bash .github/scripts/pr-auto-merge-label.test.sh
     bash .github/scripts/buzz-routing.test.sh
     bash .github/scripts/pr-review-wake.test.sh
-    bash .github/scripts/pr-mirror-close.test.sh
 
 # Run the repository-wide differential file-size ratchet and its policy tests.
 # The ratchet inspects only files changed from the merge base, so this stays

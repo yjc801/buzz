@@ -1,5 +1,10 @@
 # PR Review Routing
 
+> This repository no longer runs the PR mirror. References below to its cards,
+> close handling and tests describe the former integration. Request reviews on
+> GitHub. The watchdog and auto-merge skip PRs without a signed room binding.
+> Existing rooms and issue mirroring are unchanged.
+
 A Request-Changes round has to reach the person who can act on it. That person
 is the **author of the head**, and on these repositories nothing in GitHub's
 own metadata identifies them: every PR is opened under the owner's login,

@@ -1,5 +1,10 @@
 # PR Auto-Merge
 
+> This repository no longer runs the PR mirror. References below to its cards,
+> close handling and tests describe the former integration. Request reviews on
+> GitHub. The watchdog and auto-merge skip PRs without a signed room binding.
+> Existing rooms and issue mirroring are unchanged.
+
 Approved low- and medium-risk PRs merge themselves. The reviewer agent (Alex)
 authorizes a merge from the PR's Buzz channel; GitHub CI performs it. The
 owner stays in the loop only for high-risk changes.

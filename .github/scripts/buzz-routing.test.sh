@@ -2,7 +2,7 @@
 # Contract test for .buzz/routing.json and its validator,
 # .github/scripts/buzz-routing.sh.
 #
-# The routing file is the one place the PR mirror, the review watchdog and the
+# The routing file is the one place the review watchdog and the
 # issue mirror learn who their rooms are for. Two things are pinned here: that
 # the validator refuses every malformed shape it claims to (a file that passes
 # is a file the workflows can act on without guessing), and that the live file
@@ -91,7 +91,8 @@ if [ "$RC" -eq 0 ]; then
 fi
 
 echo "--- no workflow pins a display name or a routed pubkey any more"
-for WF in .github/workflows/buzz-pr-mirror.yml .github/workflows/buzz-pr-review-watchdog.yml .github/workflows/buzz-issue-mirror.yml; do
+check "PR mirror stays absent" "$([ ! -e .github/workflows/buzz-pr-mirror.yml ] && [ ! -e .github/workflows/buzz-pr-mirror.yaml ]; echo $?)"
+for WF in .github/workflows/buzz-pr-review-watchdog.yml .github/workflows/buzz-issue-mirror.yml; do
   check "$WF should not pin REVIEWER_NAME/CODER_NAME (names come from profiles)" \
     "$(! grep -qE '^ *(REVIEWER_NAME|CODER_NAME): ' "$WF"; echo $?)"
   check "$WF should not pin OWNER_PUBKEY/REVIEWER_PUBKEY/CODER_PUBKEY as env (they come from $FILE)" \
